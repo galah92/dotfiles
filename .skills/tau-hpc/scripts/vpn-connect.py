@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Connect to TAU GlobalProtect VPN (pure-HTTP SAML auth + 12h cookie cache).
+"""Connect to TAU GlobalProtect VPN (pure-HTTP SAML auth + split tunnel).
 
 Examples:
-  vpn-connect.py --status              Check tunnel, split routes, and cache
-  vpn-connect.py --reuse               Reconnect from 12h cache (never prompts)
+  vpn-connect.py --status              Check tunnel, split routes, uptime, and cache
+  vpn-connect.py --reuse               Reconnect from cached cookie only (never prompts)
   vpn-connect.py 123456                Connect using a 6-digit MFA code
-  vpn-connect.py --refresh-auth 123456 Refresh cached cookie without touching tun0
+  vpn-connect.py --refresh-auth 123456 Authenticate and cache cookie without touching tun0
 
+TAU's GlobalProtect gateway ends tunnels after 24 hours; gateway SAML returns a
+single-use prelogin-cookie, so reconnects normally require a fresh 6-digit OTP.
 Credentials: TAU_USERNAME / TAU_PASSWORD env vars, falling back to ~/.config/tau-hpc/env.
 Exit status: 0 if connected/refreshed, nonzero otherwise.
 """
@@ -39,7 +41,9 @@ import xml.etree.ElementTree as ET
 VPN_HOST = "vpn.tau.ac.il"
 PRELOGIN_URL = f"https://{VPN_HOST}/ssl-vpn/prelogin.esp"
 TAU_ROUTE_IPS = ("132.66.242.133", "132.67.132.36")
-CACHE_TTL = 12 * 3600
+GATEWAY_SESSION_TTL = 24 * 3600
+PORTAL_COOKIE_TTL = 12 * 3600
+PRELOGIN_COOKIE_TTL = 5 * 60
 VPNC_SCRIPTS = ("/usr/share/vpnc-scripts/vpnc-script", "/etc/vpnc/vpnc-script")
 
 
@@ -74,10 +78,22 @@ def load_cache() -> dict | None:
         d = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if time.time() - d.get("created_at", 0) > CACHE_TTL:
-        print("[i] Cached VPN auth expired (>12h); fresh MFA required")
+    if not d.get("username"):
         return None
-    return d if d.get("username") and (d.get("prelogin_cookie") or d.get("portal_userauthcookie")) else None
+    age = time.time() - float(d.get("created_at", 0))
+    portal_cookie = d.get("portal_userauthcookie") if age <= PORTAL_COOKIE_TTL else None
+    prelogin_cookie = (
+        d.get("prelogin_cookie")
+        if not d.get("prelogin_consumed", False) and age <= PRELOGIN_COOKIE_TTL
+        else None
+    )
+    if not (portal_cookie or prelogin_cookie):
+        return None
+    return {
+        **d,
+        "portal_userauthcookie": portal_cookie,
+        "prelogin_cookie": prelogin_cookie,
+    }
 
 
 def save_cache(cred: dict) -> None:
@@ -238,11 +254,37 @@ def tunnel_healthy() -> bool:
     )
 
 
-def openconnect_running() -> bool:
+def openconnect_pid() -> int | None:
     with contextlib.suppress(OSError, ValueError):
-        os.kill(int((state_dir() / "openconnect.pid").read_text().strip()), 0)
-        return True
-    return subprocess.run(["pgrep", "-x", "openconnect"], capture_output=True).returncode == 0
+        pid = int((state_dir() / "openconnect.pid").read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    r = subprocess.run(["pgrep", "-xo", "openconnect"], capture_output=True, text=True)
+    if r.returncode == 0 and r.stdout.strip().isdigit():
+        return int(r.stdout.strip())
+    return None
+
+
+def openconnect_running() -> bool:
+    return openconnect_pid() is not None
+
+
+def tunnel_age_seconds() -> float | None:
+    pid = openconnect_pid()
+    candidates = [Path(f"/proc/{pid}")] if pid is not None else []
+    candidates.append(state_dir() / "openconnect.pid")
+    for p in candidates:
+        with contextlib.suppress(OSError):
+            return max(0.0, time.time() - p.stat().st_mtime)
+    return None
+
+
+def format_duration(seconds: float) -> str:
+    mins = int(round(max(0.0, seconds) / 60))
+    if mins < 60:
+        return f"{mins}m"
+    hours, rem_mins = divmod(mins, 60)
+    return f"{hours}h{rem_mins:02d}m" if rem_mins else f"{hours}h"
 
 
 def split_tunnel_cmd() -> str:
@@ -265,6 +307,9 @@ def connect_vpn(cred: dict, *, fresh: bool) -> bool:
     order = (("gateway:prelogin-cookie", "prelogin_cookie"), ("portal:portal-userauthcookie", "portal_userauthcookie"))
     methods = [(g, cred[k]) for g, k in (order if fresh else reversed(order)) if cred.get(k)]
     for group, secret in methods:
+        if group == "gateway:prelogin-cookie":
+            cred["prelogin_consumed"] = True
+            save_cache(cred)
         cmd = [
             "sudo", "openconnect", "--protocol=gp", f"--user={cred['username']}",
             f"--usergroup={group}", "--passwd-on-stdin", "--background",
@@ -297,9 +342,19 @@ def main() -> None:
     if args.status:
         c = "yes" if load_cache() else "no"
         if tunnel_healthy():
-            print(f"[+] TAU VPN connected: tun0 and both split routes are active; cached_reauth={c}")
+            age = tunnel_age_seconds()
+            timing = ""
+            if age is not None:
+                rem = GATEWAY_SESSION_TTL - age
+                left = f"~{format_duration(rem)} until 24h cutoff" if rem > 0 else "past 24h cutoff"
+                timing = f" (up {format_duration(age)}, {left})"
+            print(f"[+] TAU VPN connected: tun0 and both split routes are active{timing}; cached_reauth={c}")
             raise SystemExit(0)
-        print("[i] openconnect running; waiting on tun0/routes" if openconnect_running() else f"[-] TAU VPN disconnected; cached_reauth={c}")
+        if openconnect_running():
+            print("[i] openconnect running; waiting on tun0/routes")
+        else:
+            extra = " (fresh 6-digit OTP required; TAU gateway sessions expire after 24h)" if c == "no" else ""
+            print(f"[-] TAU VPN disconnected; cached_reauth={c}{extra}")
         raise SystemExit(1)
 
     d = state_dir()
