@@ -24,11 +24,10 @@ Never disconnect or duplicate a healthy shared tunnel. Run `vpn-connect.py --hel
 ```bash
 VPN="$HOME/dotfiles/.skills/tau-hpc/scripts/vpn-connect.py"
 python3 "$VPN" --status       # trust this summary (shows uptime / 24h cutoff); nonzero = disconnected
-python3 "$VPN" --reuse        # try only if disconnected with cached_reauth=yes
-python3 "$VPN" <6-DIGIT-OTP>  # ask user for OTP when disconnected with cached_reauth=no
+python3 "$VPN" <6-DIGIT-OTP>  # ask user for OTP when disconnected
 ```
 
-TAU's GlobalProtect gateway drops tunnels after **24 hours** (and VM reboots clear them); gateway SAML returns a single-use `prelogin-cookie`, so `cached_reauth` is normally `no` and reconnects need a fresh 6-digit OTP. Split tunnel routes `132.66.0.0/16` and `132.67.0.0/16` via `tun0` (add `TAU_EXTRA_VPN_HOSTS=<host>` if needed).
+TAU's GlobalProtect gateway drops tunnels after **24 hours** (and VM reboots clear them) and disables reusable portal auth cookies, so every reconnect needs a fresh 6-digit OTP. Split tunnel routes `132.66.0.0/16` and `132.67.0.0/16` via `tun0` (add `TAU_EXTRA_VPN_HOSTS=<host>` if needed).
 
 ## Remote commands
 
