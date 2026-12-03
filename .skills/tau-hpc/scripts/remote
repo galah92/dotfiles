@@ -90,15 +90,51 @@ TARGETS = {
 }
 
 
+def ssh_options_for(target: dict[str, object]) -> tuple[str, ...]:
+    ctrl_dir = Path(f"/tmp/tau-ssh-{os.getuid()}")
+    ctrl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return (
+        *target["ssh_options"],
+        "-o",
+        "LogLevel=ERROR",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        f"ControlPath={ctrl_dir}/%C",
+        "-o",
+        "ControlPersist=5m",
+    )
+
+
+def build_status_command(pattern: str | None) -> str:
+    flt = f" | grep -E {shlex.quote('JOBID|' + pattern)}" if pattern else ""
+    sacct_flt = f" | grep -E {shlex.quote(pattern)}" if pattern else ""
+    return (
+        'echo "=== QUEUE ==="; '
+        f'squeue -u "$USER" -o "%.12i %.14P %.24j %.4t %.10M %.10l %.14R"{flt} || true; '
+        'echo "=== PENDING START ==="; '
+        f'squeue -u "$USER" -t PD --start -o "%.12i %.24j %.20S %.18R"{flt} || true; '
+        'echo "=== RECENT ISSUES (24h) ==="; '
+        'sacct -u "$USER" -S "$(date -d \'24 hours ago\' +%Y-%m-%dT%H:%M)" -n -X '
+        '-o JobID%12,JobName%24,State%14,ExitCode%8,NodeList%12,Elapsed%10 '
+        f'| grep -E "FAILED|PREEMPTED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|CANCELLED"{sacct_flt} | tail -n 20 || true'
+    )
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     if not argv or argv[0] not in (*TARGETS, "-h", "--help"):
         argv = ["power", *argv]
     parser = argparse.ArgumentParser(
         prog="tau",
-        usage="tau [power|cs|tml|apdl|mass] ([-C DIR] [-c CMD | CMD ...] | put LOCAL REMOTE | get REMOTE LOCAL)",
-        description="Run a command or transfer files on a TAU HPC host.",
+        usage="tau [power|cs|tml|apdl|mass] ([-C DIR] [-c CMD | CMD ...] | status [REGEX] | put LOCAL REMOTE | get REMOTE LOCAL)",
+        description="Run a command, inspect SLURM status, or transfer files on a TAU HPC host.",
         epilog=(
             "Power is the default target. Use -c for shell syntax (pipes, redirects, multiline). "
+            "Use 'status [REGEX]' to inspect active jobs, pending start times, and 24h failures. "
             "For put/get, relative REMOTE paths resolve under the target's default working directory."
         ),
     )
@@ -148,7 +184,15 @@ def build_remote_command(args: argparse.Namespace) -> str:
 
     command = args.shell_command
     if command is None:
-        command = "exec " + shlex.join(args.command)
+        cmd_tokens = list(args.command)
+        if cmd_tokens[:1] == ["run"] and len(cmd_tokens) >= 2:
+            cmd_tokens = cmd_tokens[1:]
+        if cmd_tokens[:1] == ["status"] and len(cmd_tokens) <= 2 and args.target != "mass":
+            command = build_status_command(cmd_tokens[1] if len(cmd_tokens) == 2 else None)
+        elif len(cmd_tokens) == 1 and any(ch in cmd_tokens[0] for ch in " \t\n;&|><$`\"'()"):
+            command = cmd_tokens[0]
+        else:
+            command = "exec " + shlex.join(cmd_tokens)
 
     statements = [str(target["setup"]), change_directory, command]
     body = "; ".join(statement for statement in statements if statement)
@@ -174,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
     environment = os.environ.copy()
     environment["SSHPASS"] = password
 
+    ssh_opts = ssh_options_for(target)
+
     if args.shell_command is None and len(args.command) == 3 and args.command[0] in {"put", "get"}:
         mode, src, dst = args.command
         if mode == "put":
@@ -187,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
                 remote_path += "/"
             pair = [f'{username}@{target["host"]}:{remote_path}', dst]
         if shutil.which("rsync"):
-            ssh_cmd = shlex.join(["ssh", *target["ssh_options"]])
+            ssh_cmd = shlex.join(["ssh", *ssh_opts])
             command = [
                 "sshpass",
                 "-e",
@@ -201,14 +247,14 @@ def main(argv: list[str] | None = None) -> int:
                 *pair,
             ]
         else:
-            command = ["sshpass", "-e", "scp", "-r", "-C", *target["ssh_options"], *pair]
+            command = ["sshpass", "-e", "scp", "-r", "-C", *ssh_opts, *pair]
         return subprocess.run(command, env=environment, check=False).returncode
 
     command = [
         "sshpass",
         "-e",
         "ssh",
-        *target["ssh_options"],
+        *ssh_opts,
         f'{username}@{target["host"]}',
         build_remote_command(args),
     ]
