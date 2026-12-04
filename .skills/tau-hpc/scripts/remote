@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import time
 
 
 def load_saved_env() -> dict[str, str]:
@@ -130,11 +133,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         argv = ["power", *argv]
     parser = argparse.ArgumentParser(
         prog="tau",
-        usage="tau [power|cs|tml|apdl|mass] ([-C DIR] [-c CMD | CMD ...] | status [REGEX] | put LOCAL REMOTE | get REMOTE LOCAL)",
-        description="Run a command, inspect SLURM status, or transfer files on a TAU HPC host.",
+        usage="tau [power|cs|tml|apdl|mass] ([-C DIR] [-c CMD | CMD ...] | status [REGEX] | wait [OPTS] [JOB_OR_REGEX ...] | put LOCAL REMOTE | get REMOTE LOCAL)",
+        description="Run a command, inspect/wait on SLURM jobs, or transfer files on a TAU HPC host.",
         epilog=(
             "Power is the default target. Use -c for shell syntax (pipes, redirects, multiline). "
             "Use 'status [REGEX]' to inspect active jobs, pending start times, and 24h failures. "
+            "Use 'wait [--interval 60] [--timeout 14400] [--no-fail-fast] [JOB_OR_REGEX ...]' to block "
+            "until matching SLURM jobs finish or fail (zero LLM tokens). "
             "For put/get, relative REMOTE paths resolve under the target's default working directory."
         ),
     )
@@ -202,6 +207,189 @@ def build_remote_command(args: argparse.Namespace) -> str:
     return f"/bin/bash -lc {shlex.quote(body)}"
 
 
+BAD_STATES = ("FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY", "CANCELLED")
+
+
+def run_remote_raw(
+    target: dict[str, object],
+    username: str,
+    ssh_opts: tuple[str, ...],
+    environment: dict[str, str],
+    shell_cmd: str,
+) -> subprocess.CompletedProcess[str]:
+    statements = [str(target["setup"]), shell_cmd]
+    body = "; ".join(s for s in statements if s)
+    if target.get("tcsh"):
+        b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
+        remote_cmd = f"""/bin/bash -lc 'eval "$(echo {b64} | base64 -d)"'"""
+    else:
+        remote_cmd = f"/bin/bash -lc {shlex.quote(body)}"
+    cmd = ["sshpass", "-e", "ssh", *ssh_opts, f'{username}@{target["host"]}', remote_cmd]
+    return subprocess.run(cmd, env=environment, capture_output=True, text=True, check=False)
+
+
+def run_wait(
+    target_name: str,
+    target: dict[str, object],
+    username: str,
+    ssh_opts: tuple[str, ...],
+    environment: dict[str, str],
+    wait_argv: list[str],
+) -> int:
+    if target_name == "mass":
+        print("tau wait: not supported on mass (no SLURM)", file=sys.stderr)
+        return 2
+    wp = argparse.ArgumentParser(prog=f"tau {target_name} wait")
+    wp.add_argument("--interval", type=int, default=60, help="poll interval in seconds (default: 60)")
+    wp.add_argument("--timeout", type=int, default=14400, help="max wait seconds before exit 124 (default: 14400)")
+    wp.add_argument("--no-fail-fast", action="store_true", help="keep waiting even if one job fails")
+    wp.add_argument("selectors", nargs="*", help="SLURM job IDs (comma/space separated) or a job-name regex")
+    wargs = wp.parse_args(wait_argv)
+
+    job_ids: list[str] = []
+    patterns: list[str] = []
+    for sel in wargs.selectors:
+        parts = [p.strip() for p in sel.split(",") if p.strip()]
+        if parts and all(re.fullmatch(r"\d+(_\d+)?", p) for p in parts):
+            job_ids.extend(parts)
+        else:
+            patterns.append(sel)
+    regex = re.compile("|".join(f"(?:{p})" for p in patterns)) if patterns else None
+
+    start_mono = time.monotonic()
+    # Capture remote cluster local clock once so sacct -S matches cluster timezone (not UTC).
+    ts_res = run_remote_raw(target, username, ssh_opts, environment, "date -d '2 minutes ago' +%Y-%m-%dT%H:%M:%S")
+    sacct_start = (
+        ts_res.stdout.strip().splitlines()[-1].strip()
+        if ts_res.returncode == 0 and ts_res.stdout.strip()
+        else datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    )
+    tracked_ids: set[str] = set(job_ids)
+    # Ignore pre-existing failed jobs that already ended before wait started (unless explicitly passed by ID).
+    baseline_bad_ids: set[str] | None = None
+    last_sig: str | None = None
+    ssh_failures = 0
+    seen_any = False
+
+    def matches(jid: str, jname: str) -> bool:
+        base_id = jid.split("_", 1)[0].split(".", 1)[0]
+        if job_ids and (jid in job_ids or base_id in job_ids):
+            return True
+        if regex and (regex.search(jname) or regex.search(jid)):
+            return True
+        return not job_ids and regex is None
+
+    while True:
+        sq_cmd = 'squeue -u "$USER" -h -o "%i|%j|%t|%M|%l|%N|%r" 2>/dev/null || true'
+        if job_ids and not regex:
+            jlist = shlex.quote(",".join(sorted(set(job_ids))))
+            sa_cmd = f'sacct -j {jlist} -n -P -X -o JobID,JobName,State,ExitCode,NodeList,Elapsed 2>/dev/null || true'
+        else:
+            sa_cmd = (
+                f'sacct -u "$USER" -S {shlex.quote(sacct_start)} -n -P -X '
+                '-o JobID,JobName,State,ExitCode,NodeList,Elapsed 2>/dev/null || true'
+            )
+        probe = f'echo "__SQ__"; {sq_cmd}; echo "__SA__"; {sa_cmd}'
+        res = run_remote_raw(target, username, ssh_opts, environment, probe)
+
+        if res.returncode != 0 or "__SQ__" not in res.stdout:
+            ssh_failures += 1
+            err_tail = (res.stderr or res.stdout).strip().splitlines()[-1:] or ["unknown SSH error"]
+            print(f"[tau wait] SSH error ({ssh_failures}/3): {err_tail[0]}", file=sys.stderr, flush=True)
+            if ssh_failures >= 3:
+                print("[tau wait] Aborting: SSH/VPN unreachable (check vpn-connect.py --status).", file=sys.stderr)
+                return 3
+            time.sleep(min(15, max(5, wargs.interval)))
+            continue
+        ssh_failures = 0
+
+        sq_part, _, sa_part = res.stdout.partition("__SA__")
+        sq_lines = [ln.strip() for ln in sq_part.replace("__SQ__", "").splitlines() if "|" in ln]
+        sa_lines = [ln.strip() for ln in sa_part.splitlines() if "|" in ln]
+
+        active: list[list[str]] = []
+        active_ids: set[str] = set()
+        for ln in sq_lines:
+            cols = ln.split("|")
+            if len(cols) >= 7 and matches(cols[0], cols[1]):
+                active.append(cols)
+                active_ids.add(cols[0])
+                tracked_ids.add(cols[0])
+                seen_any = True
+
+        bad_rows: list[list[str]] = []
+        done_rows: list[list[str]] = []
+        raw_bad_ids: set[str] = set()
+        for ln in sa_lines:
+            cols = ln.split("|")
+            if len(cols) < 6:
+                continue
+            jid, jname, state = cols[0], cols[1], cols[2].split()[0]
+            if not (jid in tracked_ids or matches(jid, jname)):
+                continue
+            if jid in active_ids:
+                continue  # Requeued / still running
+            if any(state.startswith(b) for b in BAD_STATES):
+                raw_bad_ids.add(jid)
+                if baseline_bad_ids is None or jid not in baseline_bad_ids:
+                    bad_rows.append(cols)
+            elif state == "COMPLETED":
+                done_rows.append(cols)
+
+        if baseline_bad_ids is None:
+            # On poll 1, only flag pre-existing failures if the user explicitly passed those job IDs.
+            baseline_bad_ids = set() if job_ids else raw_bad_ids
+            if not job_ids:
+                bad_rows = []
+
+        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S UTC")
+        sig = f"act={len(active)}:{sorted((c[0], c[2]) for c in active)}|done={len(done_rows)}|bad={len(bad_rows)}"
+        if sig != last_sig:
+            st_counts: dict[str, int] = {}
+            for c in active:
+                st_counts[c[2]] = st_counts.get(c[2], 0) + 1
+            st_str = ",".join(f"{k}={v}" for k, v in sorted(st_counts.items())) or "none"
+            print(
+                f"[tau wait {now_utc}] active={len(active)} ({st_str}) completed={len(done_rows)} bad={len(bad_rows)}",
+                flush=True,
+            )
+            last_sig = sig
+
+        if bad_rows and not wargs.no_fail_fast:
+            print("=== FAILURES DETECTED ===", flush=True)
+            for c in bad_rows[-20:]:
+                print(" | ".join(c), flush=True)
+            if active:
+                print(f"=== STILL ACTIVE ({len(active)}) ===", flush=True)
+                for c in active[:20]:
+                    print(" | ".join(c), flush=True)
+            return 1
+
+        if not active:
+            if bad_rows:
+                print("=== COMPLETED WITH FAILURES ===", flush=True)
+                for c in bad_rows[-20:]:
+                    print(" | ".join(c), flush=True)
+                return 1
+            if not seen_any and not done_rows and not job_ids:
+                print("[tau wait] No matching active or recent jobs found.", flush=True)
+                return 0
+            print(f"=== ALL DONE ({len(done_rows)} completed) ===", flush=True)
+            for c in done_rows[-20:]:
+                print(" | ".join(c), flush=True)
+            return 0
+
+        elapsed = time.monotonic() - start_mono
+        if elapsed >= wargs.timeout:
+            print(f"[tau wait] Timeout after {int(elapsed)}s; {len(active)} jobs still active:", flush=True)
+            for c in active[:25]:
+                print(" | ".join(c), flush=True)
+            return 124
+
+        sleep_for = min(wargs.interval, max(1, int(wargs.timeout - elapsed)))
+        time.sleep(sleep_for)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     saved = load_saved_env() if not os.environ.get("TAU_PASSWORD") else {}
@@ -219,6 +407,9 @@ def main(argv: list[str] | None = None) -> int:
     environment["SSHPASS"] = password
 
     ssh_opts = ssh_options_for(target)
+
+    if args.shell_command is None and args.command[:1] == ["wait"]:
+        return run_wait(args.target, target, username, ssh_opts, environment, args.command[1:])
 
     if args.shell_command is None and len(args.command) == 3 and args.command[0] in {"put", "get"}:
         mode, src, dst = args.command

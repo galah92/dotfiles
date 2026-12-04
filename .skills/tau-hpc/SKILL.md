@@ -31,16 +31,17 @@ TAU's GlobalProtect gateway drops tunnels after **24 hours** (and VM reboots or 
 
 ## Remote commands
 
-Always use `tau` (or `~/.local/bin/tau` if not on `PATH`; see `tau --help`) — never call bare `ssh`/`scp` on CS because `slurm-client.cs.tau.ac.il` rotates host keys across load-balanced nodes. `tau` reuses SSH connections (`ControlMaster`, 5m). Power is the default target; use `-C <dir>` for working directory, `-c '...'` for shell syntax, and `status [REGEX]` to check queue, pending start times, and 24h failures in one call:
+Always use `tau` (or `~/.local/bin/tau` if not on `PATH`; see `tau --help`) — never call bare `ssh`/`scp` on CS because `slurm-client.cs.tau.ac.il` rotates host keys across load-balanced nodes. `tau` reuses SSH connections (`ControlMaster`, 5m). Power is the default target; use `-C <dir>` for working directory, `-c '...'` for shell syntax, `status [REGEX]` to inspect queue/failures in one call, and `wait [--interval 60] [--timeout 14400] [JOB_OR_REGEX ...]` to block at zero LLM tokens until jobs finish or fail:
 
 ```bash
 tau hostname
 tau cs status 'amt_'
+tau cs wait --interval 60 'amt_'        # exits 0 on completion, 1 on failure, 124 on timeout, 3 on VPN drop
 tau cs -C my-project -c 'tail -5 job.log'
 tau -C my-project sbatch run.sbatch
 ```
 
-For multi-job SLURM waves, offload submission, node retries, monitoring, and result syncing to a single background runner subagent (`self`) instead of polling with `schedule` timers in the main thread.
+For multi-job SLURM waves, offload submission, node retries, monitoring, and result syncing to a single **`flash`** background runner subagent (`Model="flash"`) that blocks on `tau cs wait` via a background `run_command` (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=...`) — **never** use repeating `schedule` polling timers or keep high-thinking (`inherit`/`/boost`) agents alive just to poll SLURM. Send a brief milestone update to the parent when each wave/stage finishes.
 
 ## Power SLURM (`power`)
 
@@ -71,7 +72,7 @@ Before consequential submissions, check live availability with `sinfo` / `sbatch
   - `gpu-students` / `studentkillable` (1d: TITAN, RTX 2080).
   - *(No `cpu-killable` or `gpu-h100-killable` association currently exists; verify live with `sacctmgr -n -P show assoc where user=galaharoni format=Account,Partition` before assuming new ones.)*
 - **Known bad/slow CS nodes & hardware quirks:**
-  - Exclude broken/slow GPU nodes: `#SBATCH --exclude=n-301,n-303,n-306,n-307,n-501,n-502,n-503,n-601,n-602,n-803,rack-bgw-dgx1,rack-omerl-g01` and fail fast on CUDA sanity (`python -c 'import torch; assert torch.cuda.is_available()'`).
+  - Exclude broken/slow GPU nodes: `#SBATCH --exclude=n-301,n-303,n-306,n-307,n-501,n-502,n-503,n-601,n-602,n-803,n-804,rack-bgw-dgx1,rack-omerl-g01` and fail fast on CUDA sanity (`python -c 'import torch; assert torch.cuda.is_available()'`). *(Note: `n-305` has also had cuSOLVER dense-SVD failures—prefer CPU thin-QR/SVD or exclude `n-305` for dense linear-algebra jobs.)*
   - Support `fp16 + GradScaler` fallback alongside `bf16` (unlocks V100/RTX 8000/2080 nodes), and run large `float64` linear solves on CPU Cholesky (Ada/Ampere GPUs throttle FP64 to `1/64`).
   - Leave queue headroom when other workstreams are active (avoid hogging >40–50 queued jobs from one project).
   - On CS login nodes, `ls | wc -l` counts columns—use `find` to count files.
