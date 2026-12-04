@@ -5,15 +5,19 @@ description: Connect to TAU HPC servers for experiments. Supports Power SLURM (s
 
 # TAU HPC
 
-Identify the target from the request; ask only when ambiguous.
+## Compute routing (check `tau dash` first!)
 
-| Target | Host | Use | Working directory |
+Route work across all three compute tiers instead of defaulting everything to CS:
+
+| Tier / Target | Host | Best for | Working directory |
 |---|---|---|---|
-| `power` (default) | `slurmlogin.tau.ac.il` | Non-preemptible A100/H100 jobs (4-GPU account cap) | `/scratch300/galaharoni` |
-| `cs` | `slurm-client.cs.tau.ac.il` | High-throughput killable GPUs (16 TB scratch quota) | `/specific/scratches/scratch/galaharoni` |
-| `tml` | `slurm-client.cs.tau.ac.il` | TML course storage | `/home/sharifm/teaching/tml-0368-4075/galaharoni` |
-| `apdl` | `slurm-client.cs.tau.ac.il` | APDL course storage | `/home/yandex/APDL2526a/galaharoni` |
+| **Local L4** (24 GB) | *(this VM)* | `<15 min` debug, `--self_test`, 3B single-arm probes (0 queue, 0 VPN) | `~/research/<topic>` |
+| **`power`** (default) | `slurmlogin.tau.ac.il` | **Monolithic `1–8h` jobs** (7B/8B evals, long trainings, non-resumable runs; 4 non-preemptible A100/H100 cap, persistent `/scratch300`, no Sunday wipes) + durable backup for CS checkpoints | `/scratch300/galaharoni` |
+| **`cs`** | `slurm-client.cs.tau.ac.il` | **High-throughput parallel arrays** (multi-seed/chunk sweeps with `--requeue` + checkpointing; 16 TB scratch) | `/specific/scratches/scratch/galaharoni` |
+| `tml` / `apdl` | `slurm-client.cs.tau.ac.il` | Course storage (`tml-0368-4075` / `APDL2526a`) | course dir |
 | `mass` | `rack-mad-01.cs.tau.ac.il` | Direct SSH | regular home |
+
+Always run `tau dash` (or `tau nodes`) before choosing CS vs. Power—if Power's `gpu-tad-pool` has free A100/H100 slots, prefer Power for long single jobs instead of queuing behind congested CS L40S nodes.
 
 Credentials default to `TAU_USERNAME` / `TAU_PASSWORD` (automatic fallback: `~/.config/tau-hpc/env`). Never print credentials or cached cookies.
 
@@ -31,17 +35,18 @@ TAU's GlobalProtect gateway drops tunnels after **24 hours** (and VM reboots or 
 
 ## Remote commands
 
-Always use `tau` (or `~/.local/bin/tau` if not on `PATH`; see `tau --help`) — never call bare `ssh`/`scp` on CS because `slurm-client.cs.tau.ac.il` rotates host keys across load-balanced nodes. `tau` reuses SSH connections (`ControlMaster`, 5m). Power is the default target; use `-C <dir>` for working directory, `-c '...'` for shell syntax, `status [REGEX]` to inspect queue/failures in one call, and `wait [--interval 60] [--timeout 14400] [JOB_OR_REGEX ...]` to block at zero LLM tokens until jobs finish or fail:
+Always use `tau` (or `~/.local/bin/tau` if not on `PATH`; see `tau --help`) — never call bare `ssh`/`scp` on CS because `slurm-client.cs.tau.ac.il` rotates host keys across load-balanced nodes (so never rely on `tmux` on `slurm-client` either; use SLURM `--dependency=afterok:<id>` for VPN-safe chaining, or local VM `tmux` running `watch -n 30 tau dash` for live visibility). `tau` reuses SSH connections (`ControlMaster`, 5m). Key subcommands:
 
 ```bash
-tau hostname
-tau cs status 'amt_'
-tau cs wait --interval 60 'amt_'        # exits 0 on completion, 1 on failure, 124 on timeout, 3 on VPN drop
+tau dash                                # 1-screen Local GPU + VPN + CS & Power free GPUs + running ETAs + 24h issues
+tau nodes                               # live free GPU inventory across Local GPU, CS, and Power
+tau cs status 'amt_'                    # compact queue, pending start times, and 24h failures
+tau cs wait --interval 60 'amt_'        # zero-token block: 0=done, 1=fail, 124=timeout, 3=VPN drop
 tau cs -C my-project -c 'tail -5 job.log'
-tau -C my-project sbatch run.sbatch
+tau -C my-project sbatch run.sbatch     # default target = power
 ```
 
-For multi-job SLURM waves, offload submission, node retries, monitoring, and result syncing to a single **`flash`** background runner subagent (`Model="flash"`) that blocks on `tau cs wait` via a background `run_command` (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=...`) — **never** use repeating `schedule` polling timers or keep high-thinking (`inherit`/`/boost`) agents alive just to poll SLURM. Send a brief milestone update to the parent when each wave/stage finishes.
+For ETA visibility in `tau dash`, emit a flushed `[PROGRESS]` line in long loops (e.g. `print(f"[PROGRESS] step={i}/{n} eta={eta_m:.0f}m", flush=True)` — `tau dash` also auto-estimates remaining time from `ep X/Y` or `step X/Y`). For multi-job SLURM waves, offload submission, node retries, monitoring, and result syncing to a single **`flash`** background runner subagent (`Model="flash"`) blocking on `tau cs wait` / `tau power wait` via a background `run_command` (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=...`) — **never** use repeating `schedule` polling timers or keep high-thinking (`inherit`/`/boost`) agents alive just to poll SLURM. Send a brief milestone update to the parent when each wave/stage finishes.
 
 ## Power SLURM (`power`)
 
@@ -53,16 +58,22 @@ export PATH=$HOME/.local/bin:$PATH
 cd "$HOME"
 ```
 
-Verified TAD A100 header (account cap is 4 GPUs via `MaxGRESPerAccount`; owner pool also has H100s; use `gpu-general-pool` + QOS `public` only intentionally):
+Verified TAD A100 batch template (account cap is 4 GPUs via `MaxGRESPerAccount`; owner pool also has H100s; use `gpu-general-pool` + QOS `public` only intentionally; note `/powerapps/share/bin/python3` is broken—use `/usr/bin/python3` or your venv):
 
 ```bash
 #SBATCH --account=gpu-tad-wolf_v2
 #SBATCH --partition=gpu-tad-pool
 #SBATCH --qos=0.25_656c_40g
 #SBATCH --gres=gpu:A100:1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=48G
+#SBATCH --time=06:00:00
+export HOME=/scratch300/galaharoni
+export PATH="$HOME/.local/bin:$PATH"
+export HF_HOME="$HOME/cache/huggingface"
 ```
 
-Before consequential submissions, check live availability with `sinfo` / `sbatch --test-only`.
+Before consequential submissions, check live availability with `tau power nodes` / `sbatch --test-only`.
 
 ## CS SLURM (`cs`) & MASS
 
@@ -71,8 +82,21 @@ Before consequential submissions, check live availability with `sinfo` / `sbatch
   - `gpu-research` / `killable` (1d: L40S, A6000, RTX 3090/2080, A5000, V100) — always pass `#SBATCH --requeue` and write resumable checkpoints/done-markers.
   - `gpu-students` / `studentkillable` (1d: TITAN, RTX 2080).
   - *(No `cpu-killable` or `gpu-h100-killable` association currently exists; verify live with `sacctmgr -n -P show assoc where user=galaharoni format=Account,Partition` before assuming new ones.)*
-- **Known bad/slow CS nodes & hardware quirks:**
-  - Exclude broken/slow GPU nodes: `#SBATCH --exclude=n-301,n-303,n-306,n-307,n-501,n-502,n-503,n-601,n-602,n-803,n-804,rack-bgw-dgx1,rack-omerl-g01` and fail fast on CUDA sanity (`python -c 'import torch; assert torch.cuda.is_available()'`). *(Note: `n-305` has also had cuSOLVER dense-SVD failures—prefer CPU thin-QR/SVD or exclude `n-305` for dense linear-algebra jobs.)*
+- **Node health & self-healing preflight (DO NOT hardcode permanent `--exclude=` graveyards!):**
+  - CS has `HealthCheckInterval=0`, so broken nodes stay in the pool until manually drained, while repaired nodes silently become healthy again. **Do not copy stale static `--exclude=` lists across `.sbatch` files** (they starve jobs out of dozens of free GPUs). Instead, put this 8-line self-healing GPU preflight at the top of your single generic `cs_run.sbatch` (before user code):
+    ```bash
+    if ! "$PY" -c "import torch; assert torch.cuda.is_available(); x=torch.randn(512,512,device='cuda'); (x@x).sum().item(); torch.linalg.svd(x[:64,:64])" 2>/dev/null; then
+      echo "[HW_PREFLIGHT_FAIL] node=$(hostname) restart=${SLURM_RESTART_COUNT:-0}"
+      if [ "${SLURM_RESTART_COUNT:-0}" -lt 3 ]; then
+        CUR=$(scontrol show job "$SLURM_JOB_ID" | sed -n 's/.*ExcNodeList=\([^ ]*\).*/\1/p' | head -1)
+        EXC=$([ -z "$CUR" ] || [ "$CUR" = "(null)" ] && hostname || echo "$CUR,$(hostname)")
+        scontrol update JobId="$SLURM_JOB_ID" ExcNodeList="$EXC" 2>/dev/null || true
+        scontrol requeue "$SLURM_JOB_ID" && exit 0
+      fi
+      exit 99
+    fi
+    ```
+  - Use a **self-populating shared `venv.tar`** on CS scratch (e.g., `/specific/scratches/scratch/galaharoni/cache/venv_llm_cu121.tar`): if present, `tar -xf` onto `/tmp/galaharoni-*` (~5s); if missing (cold start or after Sunday purge), build once with `uv` under `flock` and atomically `tar -cf "$TAR.tmp.$$" ... && mv -n "$TAR.tmp.$$" "$TAR"`.
   - Support `fp16 + GradScaler` fallback alongside `bf16` (unlocks V100/RTX 8000/2080 nodes), and run large `float64` linear solves on CPU Cholesky (Ada/Ampere GPUs throttle FP64 to `1/64`).
   - Leave queue headroom when other workstreams are active (avoid hogging >40–50 queued jobs from one project).
   - On CS login nodes, `ls | wc -l` counts columns—use `find` to count files.

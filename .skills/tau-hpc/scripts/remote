@@ -113,6 +113,214 @@ def ssh_options_for(target: dict[str, object]) -> tuple[str, ...]:
     )
 
 
+def local_gpu_line() -> str:
+    if not shutil.which("nvidia-smi"):
+        return "Local GPU: nvidia-smi not found"
+    res = subprocess.run(
+        [
+            "nvidia-smi",
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        return "Local GPU: " + " | ".join(ln.strip() for ln in res.stdout.splitlines() if ln.strip())
+    err = (res.stderr or res.stdout).strip().splitlines()
+    return f"Local GPU: UNAVAILABLE ({err[0] if err else 'nvidia-smi error'})"
+
+
+def vpn_status_line() -> str:
+    vpn_script = Path(__file__).resolve().parent / "vpn-connect.py"
+    if not vpn_script.is_file():
+        return "TAU VPN: status script not found"
+    res = subprocess.run(
+        [sys.executable, str(vpn_script), "--status"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    out = (res.stdout or res.stderr).strip().splitlines()
+    line = out[0] if out else f"rc={res.returncode}"
+    m = re.search(r"~(\d+)h(\d+)m until 24h cutoff", line)
+    if m and int(m.group(1)) < 2:
+        line += "  <-- WARN: <2h left!"
+    return f"TAU VPN: {line}"
+
+
+def build_nodes_python(target_name: str) -> str:
+    part_filter = "killable,studentkillable" if target_name == "cs" else "gpu-tad-pool,gpu-general-pool"
+    return f"""/usr/bin/python3 - << 'PY'
+import collections, re, subprocess
+try:
+    part_nodes = set(subprocess.check_output(
+        ["sinfo", "-p", {part_filter!r}, "-N", "-h", "-o", "%N"], text=True, stderr=subprocess.DEVNULL
+    ).split())
+except Exception:
+    part_nodes = set()
+out = subprocess.check_output(["scontrol", "show", "node", "-o"], text=True, stderr=subprocess.DEVNULL)
+by_gpu = collections.defaultdict(lambda: [0, 0, []])
+down_by_gpu = collections.defaultdict(int)
+for line in out.splitlines():
+    mn = re.search(r"NodeName=(\\S+)", line)
+    ms = re.search(r"State=(\\S+)", line)
+    mc = re.search(r"CfgTRES=(\\S+)", line)
+    ma = re.search(r"AllocTRES=(\\S+)", line)
+    mf = re.search(r"AvailableFeatures=(\\S+)", line)
+    mgres = re.search(r"Gres=(\\S+)", line)
+    if not (mn and mc): continue
+    name = mn.group(1)
+    if part_nodes and name not in part_nodes: continue
+    mg = re.search(r"gres/gpu=(\\d+)", mc.group(1))
+    if not mg: continue
+    tot = int(mg.group(1))
+    ma_g = re.search(r"gres/gpu=(\\d+)", ma.group(1)) if ma else None
+    used = int(ma_g.group(1)) if ma_g else 0
+    free = max(0, tot - used)
+    st = ms.group(1) if ms else "?"
+    gpu = ""
+    if mgres:
+        mgt = re.search(r"gpu:([^:(,]+)", mgres.group(1))
+        if mgt and not mgt.group(1).isdigit():
+            gpu = mgt.group(1)
+    if not gpu and mf and mf.group(1) != "(null)":
+        gpu = mf.group(1).split(",")[0]
+    gpu = gpu or "gpu"
+    if any(b in st for b in ("DOWN", "DRAIN", "FAIL", "NOT_RESPONDING")):
+        down_by_gpu[gpu] += tot
+        continue
+    by_gpu[gpu][0] += free
+    by_gpu[gpu][1] += tot
+    if free > 0:
+        by_gpu[gpu][2].append(f"{{name}}:{{free}}/{{tot}}")
+for gpu in sorted(by_gpu, key=lambda g: (-by_gpu[g][0], g)):
+    f, t, nodes = by_gpu[gpu]
+    dn = f" (+{{down_by_gpu[gpu]}} down)" if down_by_gpu[gpu] else ""
+    nstr = ", ".join(nodes[:8]) + (f", +{{len(nodes)-8}} more" if len(nodes) > 8 else "")
+    print(f"  {{gpu:20s}} free={{f:2d}}/{{t:<3d}}{{dn:13s}} {{nstr}}")
+if not by_gpu:
+    print("  (no up GPU nodes found)")
+PY"""
+
+
+def build_dash_python(target_name: str, pattern: str | None) -> str:
+    nodes_py = build_nodes_python(target_name)
+    return f"""{nodes_py}
+/usr/bin/python3 - << 'PY'
+import os, re, subprocess
+pat = re.compile({pattern!r}) if {pattern!r} else None
+user = os.environ.get("USER", "galaharoni")
+
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True, check=False).stdout
+
+sq = run(["squeue", "-u", user, "-h", "-o", "%i|%j|%t|%M|%l|%N|%r|%b"])
+running, pending = [], []
+for ln in sq.splitlines():
+    cols = ln.split("|")
+    if len(cols) < 8: continue
+    jid, jname = cols[0], cols[1]
+    if pat and not (pat.search(jname) or pat.search(jid)): continue
+    if cols[2] == "R": running.append(cols)
+    else: pending.append(cols)
+
+stdout_map = {{}}
+for c in running[:20]:
+    sc = run(["scontrol", "show", "job", c[0]])
+    mo = re.search(r"StdOut=(\\S+)", sc)
+    if mo: stdout_map[c[0]] = mo.group(1)
+
+def parse_elapsed_sec(elap):
+    days = 0
+    if "-" in elap:
+        d, elap = elap.split("-", 1)
+        days = int(d)
+    parts = [int(p) for p in elap.split(":")]
+    if len(parts) == 2:
+        return days * 86400 + parts[0] * 60 + parts[1]
+    if len(parts) == 3:
+        return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+    return 0
+
+def fmt_eta(sec):
+    if sec < 60: return f"~{{int(sec)}}s"
+    if sec < 3600: return f"~{{int(round(sec/60))}}m"
+    h, m = divmod(int(round(sec/60)), 60)
+    return f"~{{h}}h{{m:02d}}m"
+
+def log_progress(path, elap):
+    if not path or not os.path.isfile(path): return "(no log)"
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            sz = f.tell()
+            f.seek(max(0, sz - 8192))
+            lines = [l.strip() for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()]
+    except OSError:
+        return "(unreadable)"
+    if not lines: return "(empty log)"
+    chosen = None
+    for l in reversed(lines[-40:]):
+        if "[PROGRESS]" in l:
+            chosen = l[l.find("[PROGRESS]"):]
+            break
+    if chosen is None:
+        for l in reversed(lines[-25:]):
+            if re.search(r"\\b(eta|ep|epoch|step|class|done|%|/\\d+)\\b", l, re.I):
+                chosen = l
+                break
+    if chosen is None:
+        chosen = lines[-1]
+    if "eta" not in chosen.lower():
+        m = re.search(r"\\b(?:ep(?:och)?|step|iter|class|done|task)?\\s*=?\\s*(\\d+)\\s*/\\s*(\\d+)\\b", chosen, re.I)
+        if m:
+            done, tot = int(m.group(1)), int(m.group(2))
+            esec = parse_elapsed_sec(elap)
+            if 0 < done < tot and esec >= 30:
+                rem = esec * (tot - done) / done
+                chosen = f"{{fmt_eta(rem)}} left | {{chosen}}"
+    return chosen[:95]
+
+print(f"Running ({{len(running)}}):")
+for c in running:
+    jid, jname, _, elap, lim, node = c[0], c[1], c[2], c[3], c[4], c[5]
+    prog = log_progress(stdout_map.get(jid, ""), elap)
+    print(f"  {{jid:10s}} {{jname:22s}} {{node:12s}} {{elap:>8s}}/{{lim:<8s}} | {{prog}}")
+if not running:
+    print("  (none)")
+
+if pending:
+    st_map = {{}}
+    for ln in run(["squeue", "-u", user, "-t", "PD", "--start", "-h", "-o", "%i|%S"]).splitlines():
+        if "|" in ln:
+            k, v = ln.split("|", 1)
+            st_map[k.strip()] = v.strip()
+    print(f"Pending ({{len(pending)}}):")
+    for c in pending:
+        jid, jname, _, _, lim, _, reason, tres = c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]
+        print(f"  {{jid:10s}} {{jname:22s}} start={{st_map.get(jid,'N/A'):19s}} lim={{lim:<8s}} {{tres}} {{reason}}")
+
+sa = run(["sacct", "-u", user, "-S", "now-24hours", "-n", "-P", "-X", "-o", "JobID,JobName,State,ExitCode,NodeList,Elapsed"])
+issues = []
+for ln in sa.splitlines():
+    cols = ln.split("|")
+    if len(cols) < 6: continue
+    jid, jname, st, ec, node, elap = cols[:6]
+    if pat and not (pat.search(jname) or pat.search(jid)): continue
+    if any(st.startswith(k) for k in ("FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY")):
+        tag = "TO" if st.startswith("TIMEOUT") else ("HW?" if elap.startswith("00:00:") else "FAIL")
+        issues.append(f"  [{{tag:4s}}] {{jid:10s}} {{jname:22s}} {{node:12s}} {{elap:>8s}} {{st}} ({{ec}})")
+if issues:
+    print(f"24h Issues ({{len(issues)}}, showing last 8):")
+    for l in issues[-8:]:
+        print(l)
+PY"""
+
+
 def build_status_command(pattern: str | None) -> str:
     flt = f" | grep -E {shlex.quote('JOBID|' + pattern)}" if pattern else ""
     sacct_flt = f" | grep -E {shlex.quote(pattern)}" if pattern else ""
@@ -129,22 +337,23 @@ def build_status_command(pattern: str | None) -> str:
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    if not argv or argv[0] not in (*TARGETS, "-h", "--help"):
+    if argv and argv[0] in {"dash", "nodes"}:
+        argv = ["all", *argv]
+    elif not argv or argv[0] not in (*TARGETS, "all", "-h", "--help"):
         argv = ["power", *argv]
     parser = argparse.ArgumentParser(
         prog="tau",
-        usage="tau [power|cs|tml|apdl|mass] ([-C DIR] [-c CMD | CMD ...] | status [REGEX] | wait [OPTS] [JOB_OR_REGEX ...] | put LOCAL REMOTE | get REMOTE LOCAL)",
+        usage="tau [power|cs|tml|apdl|mass|all] ([-C DIR] [-c CMD | CMD ...] | dash [REGEX] | nodes | status [REGEX] | wait [OPTS] [JOB_OR_REGEX ...] | put LOCAL REMOTE | get REMOTE LOCAL)",
         description="Run a command, inspect/wait on SLURM jobs, or transfer files on a TAU HPC host.",
         epilog=(
-            "Power is the default target. Use -c for shell syntax (pipes, redirects, multiline). "
-            "Use 'status [REGEX]' to inspect active jobs, pending start times, and 24h failures. "
-            "Use 'wait [--interval 60] [--timeout 14400] [--no-fail-fast] [JOB_OR_REGEX ...]' to block "
-            "until matching SLURM jobs finish or fail (zero LLM tokens). "
-            "For put/get, relative REMOTE paths resolve under the target's default working directory."
+            "Power is the default target (except 'tau dash' and 'tau nodes' which default to 'all'). "
+            "Use -c for shell syntax. Use 'dash [REGEX]' for a 1-screen ETA + VPN + free-GPU dashboard, "
+            "'nodes' for live free GPU inventory, 'status [REGEX]' for queue/failures, and "
+            "'wait [--interval 60] [--timeout 14400] [--no-fail-fast] [JOB_OR_REGEX ...]' to block at zero LLM tokens."
         ),
     )
     targets = parser.add_subparsers(dest="target", required=True)
-    for name in TARGETS:
+    for name in (*TARGETS, "all"):
         target = targets.add_parser(name)
         target.add_argument(
             "-C",
@@ -402,10 +611,41 @@ def main(argv: list[str] | None = None) -> int:
         print("tau: TAU_USERNAME is empty", file=sys.stderr)
         return 2
 
-    target = TARGETS[args.target]
     environment = os.environ.copy()
     environment["SSHPASS"] = password
 
+    if args.shell_command is None and args.command[:1] in (["dash"], ["nodes"]):
+        mode = args.command[0]
+        pat = args.command[1] if mode == "dash" and len(args.command) >= 2 else None
+        if args.target == "mass":
+            print(f"tau {mode}: not supported on mass", file=sys.stderr)
+            return 2
+        cluster_list = ["cs", "power"] if args.target == "all" else [args.target]
+        print(local_gpu_line())
+        print(vpn_status_line())
+        rc = 0
+        for cname in cluster_list:
+            ctarget = TARGETS[cname]
+            cs_opts = ssh_options_for(ctarget)
+            print(f"\n=== TAU {cname.upper()} ({ctarget['host']}) ===")
+            script = build_dash_python(cname, pat) if mode == "dash" else build_nodes_python(cname)
+            res = run_remote_raw(ctarget, username, cs_opts, environment, script)
+            if res.returncode != 0:
+                rc = res.returncode
+                err = (res.stderr or res.stdout).strip().splitlines()
+                print(f"  ERROR: {err[-1] if err else 'SSH failed'}")
+            else:
+                out = "\n".join(
+                    ln for ln in res.stdout.splitlines() if not ln.startswith("tset: terminal attributes:")
+                )
+                print(out.rstrip())
+        return rc
+
+    if args.target == "all":
+        print("tau all: only supports 'dash' and 'nodes'", file=sys.stderr)
+        return 2
+
+    target = TARGETS[args.target]
     ssh_opts = ssh_options_for(target)
 
     if args.shell_command is None and args.command[:1] == ["wait"]:
