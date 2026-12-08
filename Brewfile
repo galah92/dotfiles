@@ -23,6 +23,5 @@ cask "vlc"
 
 cask "grok-build"
 cask "copilot-cli"
-cask "antigravity-cli"
 
 cask "gcloud-cli"
