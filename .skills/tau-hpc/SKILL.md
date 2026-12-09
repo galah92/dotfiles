@@ -18,6 +18,9 @@ Route work across all three compute tiers instead of defaulting everything to CS
 | `mass` | `rack-mad-01.cs.tau.ac.il` | Direct SSH | regular home |
 
 Always run `tau dash` (or `tau nodes`) before choosing CS vs. Power—if Power's `gpu-tad-pool` has free A100/H100 slots, prefer Power for long single jobs instead of queuing behind congested CS L40S nodes.
+- **Parallelize by default:** Shard multi-seed or multi-arm sweeps across free Power + CS GPUs and save per-seed JSONs incrementally; never run 3 seeds serially on 1 GPU when free slots exist.
+- **Local VM guardrails:** Run at most 1 heavy GPU process on the Local L4 at a time (coordinate across `/swarm` workers), and never run >16 GiB CPU-RAM jobs (such as multi-layer Gram solves) on the 31 GiB local VM (prevents OOM reboots that drop VPN and break NVIDIA kernel modules).
+- **Avoid `/btw` background tasks:** Inside `/btw` status checks, keep commands fast and synchronous (`WaitMsBeforeAsync=10000`, e.g. parallel `tau dash`); never let a `/btw` tool call spill into a background task.
 
 Credentials default to `TAU_USERNAME` / `TAU_PASSWORD` (automatic fallback: `~/.config/tau-hpc/env`). Never print credentials or cached cookies.
 
@@ -38,15 +41,16 @@ TAU's GlobalProtect gateway drops tunnels after **24 hours** (and VM reboots or 
 Always use `tau` (or `~/.local/bin/tau` if not on `PATH`; see `tau --help`) — never call bare `ssh`/`scp` on CS because `slurm-client.cs.tau.ac.il` rotates host keys across load-balanced nodes (so never rely on `tmux` on `slurm-client` either; use SLURM `--dependency=afterok:<id>` for VPN-safe chaining, or local VM `tmux` running `watch -n 30 tau dash` for live visibility). `tau` reuses SSH connections (`ControlMaster`, 5m). Key subcommands:
 
 ```bash
-tau dash                                # 1-screen Local GPU + VPN + CS & Power free GPUs + running ETAs + 24h issues
+tau dash                                # 1-screen parallel Local GPU + VPN + CS & Power free GPUs + running ETAs + 24h issues
 tau nodes                               # live free GPU inventory across Local GPU, CS, and Power
 tau cs status 'amt_'                    # compact queue, pending start times, and 24h failures
-tau cs wait --interval 60 'amt_'        # zero-token block: 0=done, 1=fail, 124=timeout, 3=VPN drop
+tau all wait --interval 60 'amt_'       # zero-token multi-cluster block: 0=done, 1=fail, 124=timeout, 3=VPN drop
+tau power wait --until-log 'Step 1' 123 # exit 0 immediately on log regex milestone (no schedule polling needed)
 tau cs -C my-project -c 'tail -5 job.log'
 tau -C my-project sbatch run.sbatch     # default target = power
 ```
 
-For ETA visibility in `tau dash`, emit a flushed `[PROGRESS]` line in long loops (e.g. `print(f"[PROGRESS] step={i}/{n} eta={eta_m:.0f}m", flush=True)` — `tau dash` also auto-estimates remaining time from `ep X/Y` or `step X/Y`). For multi-job SLURM waves, offload submission, node retries, monitoring, and result syncing to a single **`flash`** background runner subagent (`Model="flash"`) blocking on `tau cs wait` / `tau power wait` via a background `run_command` (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=...`) — **never** use repeating `schedule` polling timers or keep high-thinking (`inherit`/`/boost`) agents alive just to poll SLURM. Send a brief milestone update to the parent when each wave/stage finishes.
+For ETA visibility in `tau dash`, emit a flushed `[PROGRESS]` line in long loops (e.g. `print(f"[PROGRESS] step={i}/{n} eta={eta_m:.0f}m", flush=True)` — `tau dash` also auto-estimates remaining time from `ep X/Y` or `step X/Y`). For multi-job SLURM waves, offload submission, node retries, monitoring, and result syncing to a fresh **`flash`** background runner subagent per wave (`Model="flash"`) blocking on `tau all wait` / `tau cs wait` / `tau power wait` via a background `run_command` (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds` >= `--timeout`) — **never** use repeating `schedule` polling timers or keep high-thinking (`inherit`/`/boost`) agents alive just to poll SLURM. Note that `tau wait` ignores `CANCELLED` by default (pass `--fail-on-cancel` if needed). Have the runner check running jobs once ~5 min after launch (or via `--until-log`) and cancel/requeue wedged nodes with `0`-byte logs and ~0s `AveCPU` (e.g. wedged `compute-0-284`). Send a brief milestone update to the parent when each wave/stage finishes.
 
 ## Power SLURM (`power`)
 
@@ -71,9 +75,10 @@ Verified TAD A100 batch template (account cap is 4 GPUs via `MaxGRESPerAccount`;
 export HOME=/scratch300/galaharoni
 export PATH="$HOME/.local/bin:$PATH"
 export HF_HOME="$HOME/cache/huggingface"
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
 ```
 
-Before consequential submissions, check live availability with `tau power nodes` / `sbatch --test-only`.
+Before consequential submissions, check live availability with `tau power nodes` / `sbatch --test-only`, and request realistic memory (e.g. `--mem=40G` for 3B jobs so they fit alongside active jobs on shared nodes).
 
 ## CS SLURM (`cs`) & MASS
 
@@ -83,11 +88,12 @@ Before consequential submissions, check live availability with `tau power nodes`
   - `gpu-students` / `studentkillable` (1d: TITAN, RTX 2080).
   - *(No `cpu-killable` or `gpu-h100-killable` association currently exists; verify live with `sacctmgr -n -P show assoc where user=galaharoni format=Account,Partition` before assuming new ones.)*
 - **Node health & self-healing preflight (DO NOT hardcode permanent `--exclude=` graveyards!):**
-  - CS has `HealthCheckInterval=0`, so broken nodes stay in the pool until manually drained, while repaired nodes silently become healthy again. **Do not copy stale static `--exclude=` lists across `.sbatch` files** (they starve jobs out of dozens of free GPUs). Instead, put this 8-line self-healing GPU preflight at the top of your single generic `cs_run.sbatch` (before user code):
+  - CS has `HealthCheckInterval=0`, so broken nodes stay in the pool until manually drained, while repaired nodes silently become healthy again. **Do not copy stale static `--exclude=` lists across `.sbatch` files** (they starve jobs out of dozens of free GPUs). Instead, put this self-healing GPU + `/tmp` preflight at the top of your single generic `cs_run.sbatch` (before user code; always build/unpack `.venv` onto node-local `/tmp`, never NFS, and set `HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1` once cached):
     ```bash
-    if ! "$PY" -c "import torch; assert torch.cuda.is_available(); x=torch.randn(512,512,device='cuda'); (x@x).sum().item(); torch.linalg.svd(x[:64,:64])" 2>/dev/null; then
-      echo "[HW_PREFLIGHT_FAIL] node=$(hostname) restart=${SLURM_RESTART_COUNT:-0}"
-      if [ "${SLURM_RESTART_COUNT:-0}" -lt 3 ]; then
+    TMP_AVAIL_GB=$(df -BG --output=avail /tmp | tail -1 | tr -dc '0-9')
+    if [ "${TMP_AVAIL_GB:-0}" -lt 15 ] || ! timeout 15 nvidia-smi -L >/dev/null 2>&1 || ! timeout 60 "$PY" -c "import torch; assert torch.cuda.is_available(); x=torch.randn(512,512,device='cuda'); (x@x).sum().item(); torch.linalg.svd(x[:64,:64])" 2>/dev/null; then
+      echo "[HW_PREFLIGHT_FAIL] node=$(hostname) tmp_gb=${TMP_AVAIL_GB:-?} restart=${SLURM_RESTART_COUNT:-0}"
+      if [ "${SLURM_RESTART_COUNT:-0}" -lt 5 ]; then
         CUR=$(scontrol show job "$SLURM_JOB_ID" | sed -n 's/.*ExcNodeList=\([^ ]*\).*/\1/p' | head -1)
         EXC=$([ -z "$CUR" ] || [ "$CUR" = "(null)" ] && hostname || echo "$CUR,$(hostname)")
         scontrol update JobId="$SLURM_JOB_ID" ExcNodeList="$EXC" 2>/dev/null || true
@@ -104,5 +110,5 @@ Before consequential submissions, check live availability with `tau power nodes`
 
 ## Safety & transfers
 
-- Use `tau [target] put <local> <remote>` / `tau [target] get <remote> <local>` (uses `rsync -az --partial` excluding `.venv`/`__pycache__`, with `scp -r -C` fallback; relative remote paths resolve under the target's default dir). Avoid transferring huge raw data over TAU VPN—download public datasets directly on the cluster. (`nova.cs.tau.ac.il` is also reachable as an alternate CS SFTP/SSH gateway.)
+- Use `tau [target] put <local> <remote>` / `tau [target] get <remote> <local>` (aliases `push` / `pull` also work; uses `rsync -az --partial` excluding `.venv`/`__pycache__`, with `scp -r -C` fallback; relative remote paths resolve under the target's default dir). Avoid transferring huge raw data over TAU VPN—download public datasets directly on the cluster. (`nova.cs.tau.ac.il` is also reachable as an alternate CS SFTP/SSH gateway.)
 - Inspect remote jobs/files before modifying or deleting; never submit/cancel jobs when only asked to inspect or advise.
