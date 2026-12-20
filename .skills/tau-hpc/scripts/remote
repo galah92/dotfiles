@@ -21,6 +21,8 @@ import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BAD_STATES = ("FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY")
+SLURM_SUBS = {"dash", "wait", "status", "logs", "requeue"}
+RSYNC_EXCLUDES = (".venv", "__pycache__", ".git", ".pytest_cache", ".ruff_cache", ".mypy_cache")
 SKIP_COMPRESS_EXTS = (
     "pt/pth/ckpt/safetensors/bin/npz/npy/tar/gz/tgz/bz2/xz/zst/zip/png/jpg/jpeg/mp4/webm/parquet"
 )
@@ -50,9 +52,8 @@ def load_saved_env() -> dict[str, str]:
 
 def ssh_opts_for(target_name: str, use_mux: bool = True) -> tuple[str, ...]:
     _, _, tcsh = TARGETS[target_name]
-    host_check = "no" if tcsh else "accept-new"
-    opts = ["-o", f"StrictHostKeyChecking={host_check}", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=15",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
+    opts = ["-o", f"StrictHostKeyChecking={'no' if tcsh else 'accept-new'}", "-o", "LogLevel=ERROR",
+            "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
     if tcsh:
         opts += ["-o", "UserKnownHostsFile=/dev/null"]
     if use_mux:
@@ -125,27 +126,36 @@ def run_helper(
 
 
 def emit_result(res: subprocess.CompletedProcess[str]) -> int:
-    out = strip_tset(res.stdout).rstrip()
-    err = strip_tset(res.stderr).strip()
-    if out:
+    if out := strip_tset(res.stdout).rstrip():
         print(out)
-    if err:
+    if err := strip_tset(res.stderr).strip():
         print(err, file=sys.stderr)
     return res.returncode
 
 
-def split_selectors(selectors: list[str]) -> tuple[list[str], str | None]:
-    ids, pats = [], []
+def parse_selectors(target_names: list[str], selectors: list[str]) -> tuple[dict[str, list[str]], str | None]:
+    multi = len(target_names) > 1
+    c_ids: dict[str, list[str]] = {c: [] for c in target_names}
+    pats: list[str] = []
     for sel in selectors:
         parts = [p.strip() for p in sel.split(",") if p.strip()]
-        if parts and all(re.fullmatch(r"\d+(_\d+)?", p) for p in parts):
-            ids.extend(parts)
+        if parts and all(re.fullmatch(r"(?:(cs|power):)?\d+(_\d+)?", p) for p in parts):
+            for p in parts:
+                if ":" in p:
+                    cn, jid = p.split(":", 1)
+                    if cn not in c_ids:
+                        raise ValueError(f"cluster '{cn}' not in target")
+                    c_ids[cn].append(jid)
+                elif multi:
+                    raise ValueError("prefix numeric IDs with 'cs:<id>'/'power:<id>', or use 'tau cs|power wait <ids>'")
+                else:
+                    c_ids[target_names[0]].append(p)
         else:
             pats.append(sel)
     regex_str = "|".join(f"(?:{p})" for p in pats) if pats else None
     if regex_str:
         re.compile(regex_str)
-    return ids, regex_str
+    return c_ids, regex_str
 
 
 def local_gpu_line() -> str:
@@ -187,19 +197,29 @@ def run_transfer(target_name: str, user: str, env: dict[str, str], mode: str, ar
     is_put = mode == "put"
     if not argv or argv[0] in ("-h", "--help"):
         kind = "LOCAL_SRC [LOCAL_SRC2 ...] REMOTE_DST" if is_put else "REMOTE_SRC [REMOTE_SRC2 ...] LOCAL_DST"
-        print(f"usage: tau {target_name} {mode} {kind}\n\nMulti-file rsync -az --partial (auto mkdir -p on get; skips compressing .pt/.tar).")
+        print(f"usage: tau {target_name} {mode} {kind}\n\nMulti-file rsync -az --partial (auto mkdir -p on get; skips .git/.venv/caches & .pt/.tar compression).")
         return 0 if argv else 2
     if len(argv) < 2:
         print(f"tau {target_name} {mode}: expected SRC [SRC2 ...] DST", file=sys.stderr)
         return 2
     host, _, tcsh = TARGETS[target_name]
     opts = ssh_opts_for(target_name)
-    sources, dst = argv[:-1], argv[-1]
+    sources, dst = list(argv[:-1]), argv[-1]
     use_rsync = bool(shutil.which("rsync"))
 
     if is_put:
         rdst = working_dir(target_name, user, dst)
-        if (dst.endswith("/") or len(sources) > 1) and not rdst.endswith("/"):
+        # Prevent 'tau put local/src remote/src' from creating nested 'remote/src/src/'
+        if (
+            len(sources) == 1
+            and not sources[0].endswith("/")
+            and not dst.endswith("/")
+            and Path(sources[0]).is_dir()
+            and PurePosixPath(sources[0]).name == PurePosixPath(rdst).name
+        ):
+            sources[0] += "/"
+            rdst += "/"
+        elif (dst.endswith("/") or len(sources) > 1) and not rdst.endswith("/"):
             rdst += "/"
         pair = [*sources, f"{user}@{host}:{rdst}"]
     else:
@@ -213,42 +233,18 @@ def run_transfer(target_name: str, user: str, env: dict[str, str], mode: str, ar
             rspec.append(f":{rp}" if (use_rsync and i > 0) else f"{user}@{host}:{rp}")
         pair = [*rspec, dst]
 
-    cmd = (
-        ["sshpass", "-e", "rsync", "-az", "--partial", f"--skip-compress={SKIP_COMPRESS_EXTS}",
-         "--exclude=.venv", "--exclude=__pycache__", "-e", shlex.join(["ssh", *opts]), *pair]
-        if use_rsync else ["sshpass", "-e", "scp", "-r", "-C", *opts, *pair]
-    )
+    if use_rsync:
+        excl = [f"--exclude={e}" for e in RSYNC_EXCLUDES]
+        cmd = ["sshpass", "-e", "rsync", "-az", "--partial", f"--skip-compress={SKIP_COMPRESS_EXTS}", *excl, "-e", shlex.join(["ssh", *opts]), *pair]
+    else:
+        cmd = ["sshpass", "-e", "scp", "-r", "-C", *opts, *pair]
     return run_passthrough(cmd, env, filter_tset=tcsh)
 
 
-def parse_wait_selectors(target_names: list[str], selectors: list[str]) -> tuple[dict[str, list[str]], list[str]]:
-    multi = len(target_names) > 1
-    c_ids: dict[str, list[str]] = {c: [] for c in target_names}
-    pats: list[str] = []
-    for sel in selectors:
-        parts = [p.strip() for p in sel.split(",") if p.strip()]
-        if parts and all(re.fullmatch(r"(?:(cs|power):)?\d+(_\d+)?", p) for p in parts):
-            for p in parts:
-                if ":" in p:
-                    cn, jid = p.split(":", 1)
-                    if cn not in c_ids:
-                        raise ValueError(f"cluster '{cn}' not in target")
-                    c_ids[cn].append(jid)
-                elif multi:
-                    raise ValueError("prefix numeric IDs with 'cs:<id>'/'power:<id>', or use 'tau cs|power wait <ids>'")
-                else:
-                    c_ids[target_names[0]].append(p)
-        else:
-            pats.append(sel)
-    return c_ids, pats
-
-
 def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list[str]) -> int:
-    if "mass" in target_names:
-        print("tau wait: not supported on mass (no SLURM)", file=sys.stderr)
-        return 2
     multi = len(target_names) > 1
-    wp = argparse.ArgumentParser(prog=f"tau {'all' if multi else target_names[0]} wait")
+    prog = f"tau {'all' if multi else target_names[0]} wait"
+    wp = argparse.ArgumentParser(prog=prog)
     wp.add_argument("--interval", type=int, default=60, help="poll interval seconds (default: 60)")
     wp.add_argument("--timeout", type=int, default=14400, help="max wait seconds before exit 124 (default: 14400)")
     wp.add_argument("--no-fail-fast", action="store_true", help="keep waiting even if one job fails")
@@ -259,40 +255,30 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
     wp.add_argument("selectors", nargs="*", help="job IDs (cs:<id>/power:<id> for 'all') or job-name regex")
     wargs = wp.parse_args(argv)
 
-    bad_states = BAD_STATES + (("CANCELLED",) if wargs.fail_on_cancel else ())
     try:
-        c_ids, pats = parse_wait_selectors(target_names, wargs.selectors)
+        c_ids, regex_str = parse_selectors(target_names, wargs.selectors)
     except ValueError as exc:
-        print(f"tau {'all' if multi else target_names[0]} wait: {exc}", file=sys.stderr)
+        print(f"{prog}: {exc}", file=sys.stderr)
         return 2
-
-    clusters = [c for c in target_names if c_ids[c]] if (any(c_ids.values()) and not pats) else list(target_names)
-    regex_str = "|".join(f"(?:{p})" for p in pats) if pats else None
-    if regex_str:
-        re.compile(regex_str)
     if wargs.until_log:
         re.compile(wargs.until_log)
 
+    bad_states = list(BAD_STATES + (("CANCELLED",) if wargs.fail_on_cancel else ()))
+    clusters = [c for c in target_names if c_ids[c]] if (any(c_ids.values()) and not regex_str) else list(target_names)
     explicit = {f"{c}:{j}" if multi else j for c in clusters for j in c_ids[c]}
     key_of = lambda c, j: f"{c}:{j}" if multi else j
+    fmt_rows = lambda rows, lim=20: "\n".join(" | ".join(r) for r in rows[:lim])
 
-    def get_start(c: str) -> tuple[str, str]:
-        r = run_ssh_raw(c, user, env, wrap_shell(c, user, "date -d '2 minutes ago' +%Y-%m-%dT%H:%M:%S"))
-        lns = [l.strip() for l in strip_tset(r.stdout).splitlines() if l.strip()]
-        return c, (lns[-1] if r.returncode == 0 and lns else datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"))
-
-    with ThreadPoolExecutor(max_workers=len(clusters)) as pool:
-        sacct_starts = dict(pool.map(get_start, clusters))
-
+    sacct_starts: dict[str, str | None] = {c: None for c in clusters}
     tracked: dict[str, set[str]] = {c: set() for c in clusters}
     baseline_bad: set[str] | None = None
     log_hits: dict[str, str] = {}
-    last_sig, ssh_errs, seen_any, t0 = None, 0, False, time.monotonic()
+    last_sig, ssh_errs, missing_polls, seen_any, t0 = None, 0, 0, False, time.monotonic()
 
     def poll_one(c: str) -> tuple[str, subprocess.CompletedProcess[str]]:
         cfg = {
             "job_ids": c_ids[c], "tracked": sorted(tracked[c]), "regex": regex_str,
-            "bad_states": list(bad_states), "sacct_start": sacct_starts[c],
+            "bad_states": bad_states, "sacct_start": sacct_starts[c],
             "until_log": wargs.until_log, "auto_heal": not wargs.no_auto_heal, "base_dir": working_dir(c, user, None),
         }
         return c, run_helper(c, user, env, "poll", cfg)
@@ -306,8 +292,7 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
             print("=== FAILURE LOG TAILS (last 15 lines) ===", file=sys.stderr, flush=True)
             for c, jids in by_c.items():
                 r = run_helper(c, user, env, "logs", {
-                    "targets": jids, "lines": 15, "head": False, "err": False,
-                    "verbose": True, "base_dir": working_dir(c, user, None),
+                    "targets": jids, "lines": 15, "head": False, "err": False, "verbose": True, "base_dir": working_dir(c, user, None),
                 }, timeout=20)
                 if out := strip_tset(r.stdout).strip():
                     print(out, file=sys.stderr, flush=True)
@@ -316,12 +301,11 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
         with ThreadPoolExecutor(max_workers=len(clusters)) as pool:
             results = list(pool.map(poll_one, clusters))
 
-        parsed: list[tuple[str, dict]] = []
-        ssh_err = None
+        parsed, ssh_err = [], None
         for c, res in results:
             try:
                 if res.returncode != 0:
-                    raise ValueError(strip_tset(res.stderr or res.stdout).strip().splitlines()[-1])
+                    raise ValueError((strip_tset(res.stderr or res.stdout).strip().splitlines() or ["SSH error"])[-1])
                 parsed.append((c, json.loads(strip_tset(res.stdout).strip())))
             except Exception as exc:
                 ssh_err = f"{c}: {exc or 'SSH error'}"
@@ -338,6 +322,8 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
 
         active, done, bad, cancelled, done_keys, raw_bad = [], [], [], [], set(), set()
         for c, data in parsed:
+            if not sacct_starts[c] and data.get("sacct_start"):
+                sacct_starts[c] = data["sacct_start"]
             for h in data.get("healed", []):
                 print(f"[tau wait] Auto-excluded {h['node']} and released job {key_of(c, h['id'])}", file=sys.stderr, flush=True)
             for jid, line in data.get("log_hits", {}).items():
@@ -363,6 +349,15 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
             if not explicit:
                 bad = []
 
+        # Guard against typo'd job IDs or brief sbatch -> squeue registration lag
+        if explicit and not (active or done or bad or cancelled or seen_any):
+            missing_polls += 1
+            if missing_polls < 3:
+                time.sleep(min(3, wargs.interval))
+                continue
+            print(f"[tau wait] Job(s) not found in squeue or sacct: {', '.join(sorted(explicit))}", file=sys.stderr)
+            return 1
+
         sig = f"{len(active)}:{sorted((r[0], r[2]) for r in active)}|{len(done)}|{len(bad)}|{len(cancelled)}|{len(log_hits)}"
         if sig != last_sig:
             st_cnt: dict[str, int] = {}
@@ -377,38 +372,35 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
             last_sig = sig
 
         if log_hits:
-            need_all = len(explicit) > 1 and not wargs.any_log and not pats
+            need_all = len(explicit) > 1 and not wargs.any_log and not regex_str
             if (not need_all) or all(k in log_hits or k in done_keys for k in explicit):
                 print(f"=== LOG MILESTONE MATCHED ({wargs.until_log}) ===", file=sys.stderr, flush=True)
-                for h in list(log_hits.values())[:20]:
-                    print(h, flush=True)
+                print("\n".join(list(log_hits.values())[:20]), flush=True)
                 return 0
 
         if bad and (not wargs.no_fail_fast or not active):
             print(f"=== {'FAILURES DETECTED' if active else 'COMPLETED WITH FAILURES'} ===", file=sys.stderr, flush=True)
-            print("\n".join(" | ".join(r) for r in bad[-20:]), file=sys.stderr, flush=True)
+            print(fmt_rows(bad[-20:]), file=sys.stderr, flush=True)
             dump_fail_tails(bad[-20:])
             if active:
-                print(f"=== STILL ACTIVE ({len(active)}) ===", file=sys.stderr, flush=True)
-                print("\n".join(" | ".join(r) for r in active[:20]), file=sys.stderr, flush=True)
+                print(f"=== STILL ACTIVE ({len(active)}) ===\n{fmt_rows(active)}", file=sys.stderr, flush=True)
             return 1
 
         if not active:
-            if not (seen_any or done or cancelled or explicit):
+            if not (seen_any or done or cancelled):
                 print("[tau wait] No matching active or recent jobs found.", file=sys.stderr, flush=True)
                 return 0
             can_note = f", {len(cancelled)} cancelled" if cancelled else ""
             print(f"=== ALL DONE ({len(done)} completed{can_note}) ===", file=sys.stderr, flush=True)
             if done:
-                print("\n".join(" | ".join(r) for r in done[-20:]), flush=True)
+                print(fmt_rows(done[-20:]), flush=True)
             if cancelled:
-                print(f"=== CANCELLED ({len(cancelled)}) ===\n" + "\n".join(" | ".join(r) for r in cancelled[-10:]), file=sys.stderr, flush=True)
+                print(f"=== CANCELLED ({len(cancelled)}) ===\n{fmt_rows(cancelled[-10:], 10)}", file=sys.stderr, flush=True)
             return 0
 
         elapsed = time.monotonic() - t0
         if elapsed >= wargs.timeout:
-            print(f"[tau wait] Timeout after {int(elapsed)}s; {len(active)} jobs still active:", file=sys.stderr, flush=True)
-            print("\n".join(" | ".join(r) for r in active[:25]), file=sys.stderr, flush=True)
+            print(f"[tau wait] Timeout after {int(elapsed)}s; {len(active)} jobs still active:\n{fmt_rows(active, 25)}", file=sys.stderr, flush=True)
             return 124
         time.sleep(min(wargs.interval, max(1, int(wargs.timeout - elapsed))))
 
@@ -434,10 +426,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "  tau template <power|cs>          Print verified .sbatch template (with self-healing CS preflight)\n"
             "  tau dash [REGEX]                 Local GPU + VPN + CS & Power free GPUs/quota/RAM/CPU + running ETAs\n"
             "  tau <t> status [ID|REGEX ...]    Queue, pending start times, and sacct/24h issues\n"
-            "  tau <t> logs [-n 40] <ID...>     Job StdOut/StdErr via scontrol+sacct (raw stdout for single job)\n"
-            "  tau <t> wait [OPTS] [SEL ...]    Zero-token wait (0=done, 1=fail+tail, 124=timeout, 3=VPN, 130=SIGINT)\n"
+            "  tau <t> logs [-n 40] <ID|REGEX>  Job StdOut/StdErr via scontrol+sacct (raw stdout for single job)\n"
+            "  tau <t> wait [OPTS] [SEL ...]    Zero-token wait (0=done, 1=fail/missing, 124=timeout, 3=VPN, 130=SIGINT)\n"
             "  tau <t> requeue <ID> [--exclude] Safely requeuehold, update ExcNodeList while PENDING, and release\n"
-            "  tau <t> put|get SRC... DST       Multi-file rsync (auto mkdir -p on get; skips compressing .pt/.tar)\n"
+            "  tau <t> put|get SRC... DST       Multi-file rsync (auto mkdir -p on get; skips .git/.venv & .pt/.tar zip)\n"
             "  tau <t> [--] CMD ...             Run native remote Unix/Slurm commands (sbatch, scancel, tail, find...)\n\n"
             "Target <t> is required (power, cs, tml, apdl, mass, all). Progress/errors go to stderr; data to stdout."
         ),
@@ -470,14 +462,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.target == "template":
         tp = argparse.ArgumentParser(prog="tau template", description="Print verified SLURM .sbatch template.")
         tp.add_argument("cluster", choices=("power", "cs"))
-        saved = load_saved_env()
-        merged_env = {**saved, **os.environ}
+        merged = {**load_saved_env(), **os.environ}
         text = (SCRIPT_DIR / "templates" / f"{tp.parse_args(args.command).cluster}.sbatch").read_text(encoding="utf-8")
-        text = (
-            text.replace("galaharoni", merged_env.get("TAU_USERNAME", "galaharoni"))
-            .replace("gpu-tad-wolf_v2", merged_env.get("TAU_POWER_ACCOUNT", "gpu-tad-wolf_v2"))
-            .replace("0.25_656c_40g", merged_env.get("TAU_POWER_QOS", "0.25_656c_40g"))
-        )
+        for old, key in (("galaharoni", "TAU_USERNAME"), ("gpu-tad-wolf_v2", "TAU_POWER_ACCOUNT"), ("0.25_656c_40g", "TAU_POWER_QOS")):
+            text = text.replace(old, merged.get(key, old))
         print(text, end="")
         return 0
 
@@ -492,10 +480,11 @@ def main(argv: list[str] | None = None) -> int:
     sub = args.command[0] if (args.shell_command is None and not args.passthrough and args.command) else None
     rest = args.command[1:] if sub else []
 
+    if args.target == "mass" and sub in SLURM_SUBS:
+        print(f"tau {sub}: not supported on mass (no SLURM)", file=sys.stderr)
+        return 2
+
     if sub == "dash":
-        if args.target == "mass":
-            print("tau dash: not supported on mass", file=sys.stderr)
-            return 2
         dp = argparse.ArgumentParser(prog=f"tau {args.target} dash")
         dp.add_argument("pattern", nargs="?", help="optional job-name/ID regex filter")
         pat = dp.parse_args(rest).pattern
@@ -526,29 +515,23 @@ def main(argv: list[str] | None = None) -> int:
     if sub == "wait":
         return run_wait([args.target], user, env, rest)
     if sub == "status":
-        if args.target == "mass":
-            print("tau status: not supported on mass", file=sys.stderr)
-            return 2
         sp = argparse.ArgumentParser(prog=f"tau {args.target} status", description="Queue, pending starts, and sacct/24h issues.")
         sp.add_argument("selectors", nargs="*", help="optional job IDs or job-name regexes")
-        ids, rgx = split_selectors(sp.parse_args(rest).selectors)
-        return emit_result(run_helper(args.target, user, env, "status", {"job_ids": ids, "regex": rgx}))
+        c_ids, rgx = parse_selectors([args.target], sp.parse_args(rest).selectors)
+        return emit_result(run_helper(args.target, user, env, "status", {"job_ids": c_ids[args.target], "regex": rgx}))
     if sub == "logs":
-        lp = argparse.ArgumentParser(prog=f"tau {args.target} logs", description="Show StdOut/StdErr for Slurm job IDs or active job regex.")
+        lp = argparse.ArgumentParser(prog=f"tau {args.target} logs", description="Show StdOut/StdErr for Slurm job IDs or job-name regex.")
         lp.add_argument("-n", "--lines", dest="lines", type=int, default=40, help="lines to show (default: 40)")
         lp.add_argument("--head", action="store_true", help="show first N lines")
         lp.add_argument("--err", action="store_true", help="read StdErr instead of StdOut")
         lp.add_argument("-v", "--verbose", action="store_true", help="always print header even for single job")
-        lp.add_argument("targets", nargs="+", help="job ID(s) or active job-name regex")
+        lp.add_argument("targets", nargs="+", help="job ID(s) or job-name regex (active or last 24h)")
         la = lp.parse_args(rest)
         return emit_result(run_helper(args.target, user, env, "logs", {
             "targets": la.targets, "lines": la.lines, "head": la.head, "err": la.err,
             "verbose": la.verbose, "base_dir": working_dir(args.target, user, args.directory),
         }))
     if sub == "requeue":
-        if args.target == "mass":
-            print("tau requeue: not supported on mass", file=sys.stderr)
-            return 2
         rp = argparse.ArgumentParser(prog=f"tau {args.target} requeue", description="Requeuehold, update ExcNodeList while PENDING, and release.")
         rp.add_argument("job_id")
         rp.add_argument("--exclude", help="comma-separated node(s) to exclude (default: current NodeList)")

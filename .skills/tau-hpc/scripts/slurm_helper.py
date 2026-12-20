@@ -3,6 +3,7 @@
 
 import base64
 import collections
+import datetime
 import glob
 import json
 import os
@@ -11,6 +12,10 @@ import signal
 import subprocess
 import sys
 import time
+
+
+BAD_24H = ("FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY")
+STATUS_24H = BAD_24H + ("PREEMPTED", "CANCELLED")
 
 
 def run(cmd, timeout=15):
@@ -104,6 +109,10 @@ def exclude_and_release(jid, add_nodes, wait_pending=True):
     return True, f"Requeued job {jid}: state={after['JobState']} ExcNodeList={after['ExcNodeList']} Reason={after['Reason']}"
 
 
+def _sinfo_nodes(part_spec):
+    return set(out(["sinfo", "-p", part_spec, "-N", "-h", "-o", "%N"]).split())
+
+
 def _print_nodes(cfg):
     is_power = bool(cfg.get("is_power"))
     acct, qos = cfg.get("power_account", "gpu-tad-wolf_v2"), cfg.get("power_qos", "0.25_656c_40g")
@@ -118,10 +127,8 @@ def _print_nodes(cfg):
             mg = re.search(r"gres/gpu(?::[^:]+)*:(\d+)", cols[2])
             ng = int(mg.group(1)) if mg else 0
             if cols[0] == "R":
-                if cols[1] == qos:
-                    tad_used += ng
-                elif cols[1] == "owner":
-                    owner_used += ng
+                tad_used += ng if cols[1] == qos else 0
+                owner_used += ng if cols[1] == "owner" else 0
             elif cols[0] == "PD" and "MaxGRESPerAccount" in cols[3]:
                 pd_cap += 1
         left = max(0, cap - tad_used)
@@ -149,10 +156,7 @@ def _print_nodes(cfg):
             gpu = mf.group(1).split(",")[0]
         nodes[mn.group(1)] = (gpu or "gpu", max(0, tot - used), tot, ms.group(1) if ms else "?", fgb, fcpu)
 
-    def show_pool(label, part_spec, only_free=False, exclude_nodes=None):
-        pnodes = set(out(["sinfo", "-p", part_spec, "-N", "-h", "-o", "%N"]).split())
-        if exclude_nodes:
-            pnodes -= exclude_nodes
+    def show_pool(label, pnodes, only_free=False):
         by_gpu, down = collections.defaultdict(lambda: [0, 0, []]), collections.defaultdict(int)
         for name, (gpu, free, tot, st, fgb, fcpu) in nodes.items():
             if name not in pnodes:
@@ -181,24 +185,11 @@ def _print_nodes(cfg):
             print(f"{indent}{'(none free)' if only_free else '(no up GPU nodes found)'}")
 
     if is_power:
-        tad_nodes = set(out(["sinfo", "-p", "gpu-tad-pool", "-N", "-h", "-o", "%N"]).split())
-        show_pool("gpu-tad-pool", "gpu-tad-pool")
-        show_pool("gpu-general-pool (other nodes, free only)", "gpu-general-pool", only_free=True, exclude_nodes=tad_nodes)
+        tad_nodes = _sinfo_nodes("gpu-tad-pool")
+        show_pool("gpu-tad-pool", tad_nodes)
+        show_pool("gpu-general-pool (other nodes, free only)", _sinfo_nodes("gpu-general-pool") - tad_nodes, only_free=True)
     else:
-        show_pool("", "killable,studentkillable")
-
-
-def _parse_elapsed(elap):
-    days, elap = (int(elap.split("-", 1)[0]), elap.split("-", 1)[1]) if "-" in elap else (0, elap)
-    p = [int(x) for x in elap.split(":")]
-    return days * 86400 + (p[0] * 3600 + p[1] * 60 + p[2] if len(p) == 3 else p[0] * 60 + p[1] if len(p) == 2 else 0)
-
-
-def _fmt_eta(sec):
-    if sec < 60:
-        return f"~{int(sec)}s"
-    mins = int(round(sec / 60))
-    return f"~{mins}m" if mins < 60 else f"~{mins // 60}h{mins % 60:02d}m"
+        show_pool("", _sinfo_nodes("killable,studentkillable"))
 
 
 def _log_progress(path, elap):
@@ -214,82 +205,96 @@ def _log_progress(path, elap):
     if "eta" not in chosen.lower():
         m = re.search(r"\b(?:ep(?:och)?|step|iter|class|done|task)?\s*=?\s*(\d+)\s*/\s*(\d+)\b", chosen, re.I)
         if m:
-            done, tot, esec = int(m.group(1)), int(m.group(2)), _parse_elapsed(elap)
+            days, rest = (int(elap.split("-", 1)[0]), elap.split("-", 1)[1]) if "-" in elap else (0, elap)
+            p = [int(x) for x in rest.split(":")]
+            esec = days * 86400 + (p[0] * 3600 + p[1] * 60 + p[2] if len(p) == 3 else p[0] * 60 + p[1] if len(p) == 2 else 0)
+            done, tot = int(m.group(1)), int(m.group(2))
             if 0 < done < tot and esec >= 30:
-                chosen = f"{_fmt_eta(esec * (tot - done) / done)} left | {chosen}"
+                rem = esec * (tot - done) / done
+                mins = int(round(rem / 60))
+                eta = f"~{int(rem)}s" if rem < 60 else (f"~{mins}m" if mins < 60 else f"~{mins // 60}h{mins % 60:02d}m")
+                chosen = f"{eta} left | {chosen}"
     return chosen[:95]
+
+
+def _query_jobs(user, id_set, pat):
+    # Returns (queue_rows, pending_start_map)
+    q = [
+        c for ln in out(["squeue", "-u", user, "-h", "-o", "%i|%P|%j|%t|%M|%l|%N|%r|%b"]).splitlines()
+        if len(c := ln.split("|")) >= 9 and matches(c[0], c[2], id_set, pat)
+    ]
+    st_map = (
+        dict(ln.split("|", 1) for ln in out(["squeue", "-u", user, "-t", "PD", "--start", "-h", "-o", "%i|%S"]).splitlines() if "|" in ln)
+        if any(c[3] != "R" for c in q) else {}
+    )
+    return q, st_map
+
+
+def _sacct_rows(user, id_set, pat, since="now-24hours", states=None):
+    cmd = (
+        ["sacct", "-j", ",".join(sorted(id_set)), "-n", "-P", "-X", "-o", "JobID,JobName,State,ExitCode,NodeList,Elapsed"]
+        if (id_set and not pat)
+        else ["sacct", "-u", user, "-S", since, "-n", "-P", "-X", "-o", "JobID,JobName,State,ExitCode,NodeList,Elapsed"]
+    )
+    rows = []
+    for ln in out(cmd).splitlines():
+        cols = ln.split("|")
+        if len(cols) >= 6 and matches(cols[0], cols[1], id_set, pat):
+            if states is None or any(cols[2].startswith(s) for s in states):
+                rows.append(cols)
+    return rows
 
 
 def cmd_dash(cfg):
     _print_nodes(cfg)
     pat = re.compile(cfg["pattern"]) if cfg.get("pattern") else None
     user = os.environ.get("USER") or cfg.get("user", "galaharoni")
-    running, pending = [], []
-    for ln in out(["squeue", "-u", user, "-h", "-o", "%i|%j|%t|%M|%l|%N|%r|%b"]).splitlines():
-        cols = ln.split("|")
-        if len(cols) >= 8 and (not pat or pat.search(cols[1]) or pat.search(cols[0])):
-            (running if cols[2] == "R" else pending).append(cols)
+    q, st_map = _query_jobs(user, set(), pat)
+    running = [c for c in q if c[3] == "R"]
+    pending = [c for c in q if c[3] != "R"]
+    cluster = "power" if cfg.get("is_power") else "cs"
 
     print(f"Running ({len(running)}):")
     for c in running:
-        prog = _log_progress(scontrol_fields(c[0]).get("StdOut", ""), c[3]) if len(running) <= 20 else ""
-        print(f"  {c[0]:10s} {c[1]:22s} {c[5]:12s} {c[3]:>8s}/{c[4]:<8s} | {prog}")
+        prog = _log_progress(scontrol_fields(c[0]).get("StdOut", ""), c[4]) if len(running) <= 20 else ""
+        print(f"  {c[0]:10s} {c[2]:22s} {c[6]:12s} {c[4]:>8s}/{c[5]:<8s} | {prog}")
     if not running:
         print("  (none)")
-
     if pending:
-        st_map = dict(ln.split("|", 1) for ln in out(["squeue", "-u", user, "-t", "PD", "--start", "-h", "-o", "%i|%S"]).splitlines() if "|" in ln)
         print(f"Pending ({len(pending)}):")
         for c in pending:
-            hint = f" [hint: tau {'power' if cfg.get('is_power') else 'cs'} requeue {c[0]}]" if "JobHeldUser" in c[6] else ""
-            print(f"  {c[0]:10s} {c[1]:22s} start={st_map.get(c[0], 'N/A'):19s} lim={c[4]:<8s} {c[7]} {c[6]}{hint}")
-
-    issues = []
-    for ln in out(["sacct", "-u", user, "-S", "now-24hours", "-n", "-P", "-X", "-o", "JobID,JobName,State,ExitCode,NodeList,Elapsed"]).splitlines():
-        cols = ln.split("|")
-        if len(cols) >= 6 and (not pat or pat.search(cols[1]) or pat.search(cols[0])):
-            if any(cols[2].startswith(k) for k in ("FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY")):
-                tag = "TO" if cols[2].startswith("TIMEOUT") else ("HW?" if cols[5].startswith("00:00:") else "FAIL")
-                issues.append(f"  [{tag:4s}] {cols[0]:10s} {cols[1]:22s} {cols[4]:12s} {cols[5]:>8s} {cols[2]} ({cols[3]})")
+            hint = f" [hint: tau {cluster} requeue {c[0]}]" if "JobHeldUser" in c[7] else ""
+            print(f"  {c[0]:10s} {c[2]:22s} start={st_map.get(c[0], 'N/A'):19s} lim={c[5]:<8s} {c[8]} {c[7]}{hint}")
+    issues = _sacct_rows(user, set(), pat, states=BAD_24H)
     if issues:
         print(f"24h Issues ({len(issues)}, showing last 8):")
-        print("\n".join(issues[-8:]))
+        for c in issues[-8:]:
+            tag = "TO" if c[2].startswith("TIMEOUT") else ("HW?" if c[5].startswith("00:00:") else "FAIL")
+            print(f"  [{tag:4s}] {c[0]:10s} {c[1]:22s} {c[4]:12s} {c[5]:>8s} {c[2]} ({c[3]})")
 
 
 def cmd_status(cfg):
     user = os.environ.get("USER") or cfg.get("user", "galaharoni")
     id_set = set(cfg.get("job_ids") or [])
     pat = re.compile(cfg["regex"]) if cfg.get("regex") else None
-    q_rows, pd_ids = [], set()
-    for ln in out(["squeue", "-u", user, "-h", "-o", "%i|%P|%j|%t|%M|%l|%R"]).splitlines():
-        cols = ln.split("|")
-        if len(cols) >= 7 and matches(cols[0], cols[2], id_set, pat):
-            q_rows.append(cols)
-            if cols[3] == "PD":
-                pd_ids.add(cols[0])
+    q, st_map = _query_jobs(user, id_set, pat)
+
     print("=== QUEUE ===")
-    if q_rows:
+    if q:
         print(f"{'JOBID':>12s} {'PARTITION':>14s} {'NAME':>24s} {'ST':>4s} {'TIME':>10s} {'LIMIT':>10s}  NODELIST(REASON)")
-        for c in q_rows:
-            print(f"{c[0]:>12s} {c[1]:>14s} {c[2][:24]:>24s} {c[3]:>4s} {c[4]:>10s} {c[5]:>10s}  {c[6]}")
+        for c in q:
+            loc = c[6] if c[3] == "R" else f"({c[7]})"
+            print(f"{c[0]:>12s} {c[1]:>14s} {c[2][:24]:>24s} {c[3]:>4s} {c[4]:>10s} {c[5]:>10s}  {loc}")
     else:
         print("  (none)")
-    if pd_ids:
+    pending = [c for c in q if c[3] != "R"]
+    if pending:
         print("=== PENDING START ===")
-        for ln in out(["squeue", "-u", user, "-t", "PD", "--start", "-h", "-o", "%i|%j|%S|%R"]).splitlines():
-            cols = ln.split("|")
-            if len(cols) >= 4 and cols[0] in pd_ids:
-                print(f"{cols[0]:>12s} {cols[1][:24]:>24s} {cols[2]:>20s}  {cols[3]}")
-    if id_set and not pat:
-        print("=== SACCT ===")
-        rows = [ln.split("|") for ln in out(["sacct", "-j", ",".join(sorted(id_set)), "-n", "-P", "-X", "-o", "JobID,JobName,State,ExitCode,NodeList,Elapsed"]).splitlines() if "|" in ln]
-    else:
-        print("=== RECENT ISSUES (24h) ===")
-        rows = [
-            c for ln in out(["sacct", "-u", user, "-S", "now-24hours", "-n", "-P", "-X", "-o", "JobID,JobName,State,ExitCode,NodeList,Elapsed"]).splitlines()
-            if len(c := ln.split("|")) >= 6 and matches(c[0], c[1], id_set, pat)
-            and any(c[2].startswith(k) for k in ("FAILED", "PREEMPTED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "CANCELLED"))
-        ][-20:]
+        for c in pending:
+            print(f"{c[0]:>12s} {c[2][:24]:>24s} {st_map.get(c[0], 'N/A'):>20s}  {c[7]}")
+    by_ids = bool(id_set and not pat)
+    rows = _sacct_rows(user, id_set, pat, states=None if by_ids else STATUS_24H)[-20:]
+    print(f"=== {'SACCT' if by_ids else 'RECENT ISSUES (24h)'} ===")
     for c in rows:
         print(f"{c[0]:>12s} {c[1][:24]:>24s} {c[2]:>14s} {c[3]:>8s} {c[4]:>12s} {c[5]:>10s}")
     if not rows:
@@ -308,15 +313,21 @@ def cmd_logs(cfg):
             for jid in parts:
                 resolved.append((f"job {jid}", resolve_log(jid, use_err, base_dir)))
             continue
-        pat, found = re.compile(t), False
-        for ln in out(["squeue", "-u", user, "-h", "-o", "%i|%j"]).splitlines():
-            if "|" in ln:
-                jid, jname = ln.split("|", 1)
-                if pat.search(jname) or pat.search(jid):
-                    found = True
-                    resolved.append((f"job {jid} ({jname})", resolve_log(jid, use_err, base_dir)))
-        if not found:
-            print(f"tau logs: {t}: no matching active job (for raw files, use 'tau <target> tail ...')", file=sys.stderr)
+        pat = re.compile(t)
+        active_hits = [
+            (f"job {c[0]} ({c[1]})", resolve_log(c[0], use_err, base_dir))
+            for ln in out(["squeue", "-u", user, "-h", "-o", "%i|%j"]).splitlines()
+            if "|" in ln and (c := ln.split("|", 1)) and (pat.search(c[1]) or pat.search(c[0]))
+        ]
+        if active_hits:
+            resolved.extend(active_hits)
+            continue
+        recent = _sacct_rows(user, set(), pat)
+        if recent:
+            last = recent[-1]
+            resolved.append((f"job {last[0]} ({last[1]})", resolve_log(last[0], use_err, base_dir)))
+        else:
+            print(f"tau logs: {t}: no matching active or 24h job (for raw files, use 'tau <target> tail ...')", file=sys.stderr)
             rc = 1
 
     show_headers = verbose or len(resolved) > 1
@@ -350,6 +361,7 @@ def cmd_poll(cfg):
     bad_states = tuple(cfg["bad_states"])
     until_pat = re.compile(cfg["until_log"]) if cfg.get("until_log") else None
     base_dir = os.path.expandvars(cfg.get("base_dir") or "")
+    sacct_start = cfg.get("sacct_start") or (datetime.datetime.now() - datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%S")
 
     active, active_ids, healed = [], set(), []
     for ln in out(["squeue", "-u", user, "-h", "-o", "%i|%j|%t|%M|%l|%N|%r"]).splitlines():
@@ -367,15 +379,9 @@ def cmd_poll(cfg):
                         if ok:
                             healed.append({"id": cols[0], "node": bad_nodes[-1], "msg": msg})
 
-    sa_cmd = (
-        ["sacct", "-j", ",".join(sorted(id_set)), "-n", "-P", "-X", "-o", "JobID,JobName,State,ExitCode,NodeList,Elapsed"]
-        if (id_set and not pat)
-        else ["sacct", "-u", user, "-S", cfg["sacct_start"], "-n", "-P", "-X", "-o", "JobID,JobName,State,ExitCode,NodeList,Elapsed"]
-    )
     done, bad, cancelled = [], [], []
-    for ln in out(sa_cmd).splitlines():
-        cols = ln.split("|")
-        if len(cols) < 6 or cols[0] in active_ids:
+    for cols in _sacct_rows(user, id_set, pat, since=sacct_start):
+        if cols[0] in active_ids:
             continue
         if not (cols[0] in tracked or matches(cols[0], cols[1], id_set, pat)):
             continue
@@ -401,7 +407,10 @@ def cmd_poll(cfg):
                     log_hits[jid] = f"{jid}|{jname}|{line[:200]}"
                     break
 
-    print(json.dumps({"active": active, "done": done, "bad": bad, "cancelled": cancelled, "log_hits": log_hits, "healed": healed}))
+    print(json.dumps({
+        "sacct_start": sacct_start, "active": active, "done": done,
+        "bad": bad, "cancelled": cancelled, "log_hits": log_hits, "healed": healed,
+    }))
 
 
 MODES = {"dash": cmd_dash, "status": cmd_status, "logs": cmd_logs, "requeue": cmd_requeue, "poll": cmd_poll}
