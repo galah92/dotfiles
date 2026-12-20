@@ -183,8 +183,10 @@ def saml_auth(username: str, password: str, otp: str) -> tuple[str, str]:
         raise SystemExit("[-] TAU IdP rejected OTP (expired or incorrect?)")
     url, hdrs, body, cred = follow(url, hdrs, body)
     if not cred:
-        snippet = re.sub(r"\s+", " ", body).strip()[:400]
-        raise SystemExit(f"[-] No GlobalProtect prelogin-cookie found after SAML flow (ended at {url})\n[debug] body={snippet}")
+        raise SystemExit(
+            f"[-] No GlobalProtect prelogin-cookie found after SAML flow (ended at {url}) "
+            "(OTP likely expired, already used, or IdP session timed out — request a fresh 6-digit OTP)"
+        )
     return cred
 
 

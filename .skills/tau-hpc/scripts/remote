@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a command on a TAU HPC login host with the required setup."""
+"""TAU HPC CLI: SSH transport, VPN, dashboards, Slurm wait/logs/requeue, templates, and rsync."""
 
 from __future__ import annotations
 
@@ -7,442 +7,174 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import datetime
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
 
 
-def load_saved_env() -> dict[str, str]:
-    home = os.environ.get("HOME")
-    if not home:
-        return {}
-    path = Path(home) / ".config" / "tau-hpc" / "env"
-    if not path.is_file():
-        return {}
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.removeprefix("export ").strip()
-        values[k] = shlex.split(v)[0] if v.strip() else ""
-    return values
+SCRIPT_DIR = Path(__file__).resolve().parent
+BAD_STATES = ("FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY")
+SKIP_COMPRESS_EXTS = (
+    "pt/pth/ckpt/safetensors/bin/npz/npy/tar/gz/tgz/bz2/xz/zst/zip/png/jpg/jpeg/mp4/webm/parquet"
+)
 
-
-TARGETS = {
-    "power": {
-        "host": "slurmlogin.tau.ac.il",
-        "base": "/scratch300/galaharoni",
-        "setup": 'export HOME=/scratch300/galaharoni; export PATH="$HOME/.local/bin:$PATH"',
-        "ssh_options": ("-o", "StrictHostKeyChecking=no"),
-        "tcsh": False,
-    },
-    "cs": {
-        "host": "slurm-client.cs.tau.ac.il",
-        "base": "/specific/scratches/scratch/galaharoni",
-        "setup": "",
-        "ssh_options": (
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-        ),
-        "tcsh": True,
-    },
-    "tml": {
-        "host": "slurm-client.cs.tau.ac.il",
-        "base": "/home/sharifm/teaching/tml-0368-4075/galaharoni",
-        "setup": "",
-        "ssh_options": (
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-        ),
-        "tcsh": True,
-    },
-    "apdl": {
-        "host": "slurm-client.cs.tau.ac.il",
-        "base": "/home/yandex/APDL2526a/galaharoni",
-        "setup": "",
-        "ssh_options": (
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-        ),
-        "tcsh": True,
-    },
-    "mass": {
-        "host": "rack-mad-01.cs.tau.ac.il",
-        "base": None,
-        "setup": "",
-        "ssh_options": (
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-        ),
-        "tcsh": True,
-    },
+# (host, default_base_template, uses_tcsh)
+TARGETS: dict[str, tuple[str, str | None, bool]] = {
+    "power": ("slurmlogin.tau.ac.il", "/scratch300/{user}", False),
+    "cs": ("slurm-client.cs.tau.ac.il", "/specific/scratches/scratch/{user}", True),
+    "tml": ("slurm-client.cs.tau.ac.il", "/home/sharifm/teaching/tml-0368-4075/{user}", True),
+    "apdl": ("slurm-client.cs.tau.ac.il", "/home/yandex/APDL2526a/{user}", True),
+    "mass": ("rack-mad-01.cs.tau.ac.il", None, True),
 }
 
 
-def ssh_options_for(target: dict[str, object]) -> tuple[str, ...]:
-    ctrl_dir = Path(f"/tmp/tau-ssh-{os.getuid()}")
-    ctrl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return (
-        *target["ssh_options"],
-        "-o",
-        "LogLevel=ERROR",
-        "-o",
-        "ConnectTimeout=15",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=2",
-        "-o",
-        "ControlMaster=auto",
-        "-o",
-        f"ControlPath={ctrl_dir}/%C",
-        "-o",
-        "ControlPersist=5m",
-    )
+def load_saved_env() -> dict[str, str]:
+    path = Path.home() / ".config" / "tau-hpc" / "env"
+    if not path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            out[k.removeprefix("export ").strip()] = shlex.split(v)[0] if v.strip() else ""
+    return out
+
+
+def ssh_opts_for(target_name: str, use_mux: bool = True) -> tuple[str, ...]:
+    _, _, tcsh = TARGETS[target_name]
+    host_check = "no" if tcsh else "accept-new"
+    opts = ["-o", f"StrictHostKeyChecking={host_check}", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=15",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
+    if tcsh:
+        opts += ["-o", "UserKnownHostsFile=/dev/null"]
+    if use_mux:
+        xdg = os.environ.get("XDG_RUNTIME_DIR")
+        ctrl = (Path(xdg) / "tau-ssh") if (xdg and Path(xdg).is_dir()) else Path(f"/tmp/tau-ssh-{os.getuid()}")
+        ctrl.mkdir(mode=0o700, parents=True, exist_ok=True)
+        opts += ["-o", "ControlMaster=auto", "-o", f"ControlPath={ctrl}/%C", "-o", "ControlPersist=5m"]
+    else:
+        opts += ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
+    return tuple(opts)
+
+
+def working_dir(target_name: str, user: str, requested: str | None) -> str:
+    _, base_tpl, _ = TARGETS[target_name]
+    base = base_tpl.format(user=user) if base_tpl else None
+    if requested is None:
+        return base or "$HOME"
+    p = PurePosixPath(requested)
+    return str(p) if (p.is_absolute() or not base) else str(PurePosixPath(base, p))
+
+
+def strip_tset(text: str) -> str:
+    return "\n".join(ln for ln in text.splitlines() if not ln.startswith("tset: terminal attributes:"))
+
+
+def wrap_shell(target_name: str, user: str, cmd: str, cd_dir: str | None = None) -> str:
+    _, _, tcsh = TARGETS[target_name]
+    parts = [f'export HOME=/scratch300/{user}; export PATH="$HOME/.local/bin:$PATH"'] if target_name == "power" else []
+    if cd_dir is not None:
+        parts.append('cd -- "$HOME"' if cd_dir == "$HOME" else f"cd -- {shlex.quote(cd_dir)}")
+    parts.append(cmd)
+    body = "; ".join(parts)
+    if tcsh:
+        b64 = base64.b64encode(body.encode()).decode("ascii")
+        return f"""/bin/bash -lc 'eval "$(echo {b64} | base64 -d)"'"""
+    return f"/bin/bash -lc {shlex.quote(body)}"
+
+
+def run_ssh_raw(
+    target_name: str, user: str, env: dict[str, str], remote_cmd: str,
+    timeout: int = 30, stdin_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    host = TARGETS[target_name][0]
+    for use_mux in (True, False):
+        cmd = ["sshpass", "-e", "ssh", *ssh_opts_for(target_name, use_mux), f"{user}@{host}", remote_cmd]
+        try:
+            res = subprocess.run(cmd, env=env, input=stdin_text, capture_output=True, text=True, check=False, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if not use_mux:
+                return subprocess.CompletedProcess(cmd, 124, "", f"SSH timeout after {timeout}s ({host})")
+            continue
+        if use_mux and res.returncode == 255 and any(k in res.stderr for k in ("mux_client", "Control socket", "Broken pipe")):
+            continue
+        return res
+    raise AssertionError("unreachable")
+
+
+def run_helper(
+    target_name: str, user: str, env: dict[str, str], mode: str, cfg: dict[str, object], timeout: int = 30
+) -> subprocess.CompletedProcess[str]:
+    helper_src = (SCRIPT_DIR / "slurm_helper.py").read_text(encoding="utf-8")
+    payload = {
+        "user": user,
+        "power_account": env.get("TAU_POWER_ACCOUNT", "gpu-tad-wolf_v2"),
+        "power_qos": env.get("TAU_POWER_QOS", "0.25_656c_40g"),
+        **cfg,
+    }
+    b64_cfg = base64.b64encode(json.dumps(payload).encode()).decode("ascii")
+    return run_ssh_raw(target_name, user, env, f"/usr/bin/python3 - {mode} {b64_cfg}", timeout=timeout, stdin_text=helper_src)
+
+
+def emit_result(res: subprocess.CompletedProcess[str]) -> int:
+    out = strip_tset(res.stdout).rstrip()
+    err = strip_tset(res.stderr).strip()
+    if out:
+        print(out)
+    if err:
+        print(err, file=sys.stderr)
+    return res.returncode
+
+
+def split_selectors(selectors: list[str]) -> tuple[list[str], str | None]:
+    ids, pats = [], []
+    for sel in selectors:
+        parts = [p.strip() for p in sel.split(",") if p.strip()]
+        if parts and all(re.fullmatch(r"\d+(_\d+)?", p) for p in parts):
+            ids.extend(parts)
+        else:
+            pats.append(sel)
+    regex_str = "|".join(f"(?:{p})" for p in pats) if pats else None
+    if regex_str:
+        re.compile(regex_str)
+    return ids, regex_str
 
 
 def local_gpu_line() -> str:
     if not shutil.which("nvidia-smi"):
         return "Local GPU: nvidia-smi not found"
-    res = subprocess.run(
-        [
-            "nvidia-smi",
-            "--query-gpu=name,utilization.gpu,memory.used,memory.total",
-            "--format=csv,noheader",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
+    r = subprocess.run(
+        ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader"],
+        capture_output=True, text=True, timeout=5, check=False,
     )
-    if res.returncode == 0 and res.stdout.strip():
-        return "Local GPU: " + " | ".join(ln.strip() for ln in res.stdout.splitlines() if ln.strip())
-    err = (res.stderr or res.stdout).strip().splitlines()
+    if r.returncode == 0 and r.stdout.strip():
+        return "Local GPU: " + " | ".join(ln.strip() for ln in r.stdout.splitlines() if ln.strip())
+    err = (r.stderr or r.stdout).strip().splitlines()
     return f"Local GPU: UNAVAILABLE ({err[0] if err else 'nvidia-smi error'})"
 
 
 def vpn_status_line() -> str:
-    vpn_script = Path(__file__).resolve().parent / "vpn-connect.py"
-    if not vpn_script.is_file():
+    vpn = SCRIPT_DIR / "vpn-connect.py"
+    if not vpn.is_file():
         return "TAU VPN: status script not found"
-    res = subprocess.run(
-        [sys.executable, str(vpn_script), "--status"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    out = (res.stdout or res.stderr).strip().splitlines()
-    line = out[0] if out else f"rc={res.returncode}"
+    r = subprocess.run([sys.executable, str(vpn), "--status"], capture_output=True, text=True, timeout=5, check=False)
+    line = ((r.stdout or r.stderr).strip().splitlines() or [f"rc={r.returncode}"])[0]
     m = re.search(r"~(\d+)h(\d+)m until 24h cutoff", line)
-    if m and int(m.group(1)) < 2:
-        line += "  <-- WARN: <2h left!"
-    return f"TAU VPN: {line}"
+    return f"TAU VPN: {line}{'  <-- WARN: <2h left!' if (m and int(m.group(1)) < 2) else ''}"
 
 
-def build_nodes_python(target_name: str) -> str:
-    part_filter = "killable,studentkillable" if target_name == "cs" else "gpu-tad-pool,gpu-general-pool"
-    return f"""/usr/bin/python3 - << 'PY'
-import collections, re, subprocess
-try:
-    part_nodes = set(subprocess.check_output(
-        ["sinfo", "-p", {part_filter!r}, "-N", "-h", "-o", "%N"], text=True, stderr=subprocess.DEVNULL
-    ).split())
-except Exception:
-    part_nodes = set()
-out = subprocess.check_output(["scontrol", "show", "node", "-o"], text=True, stderr=subprocess.DEVNULL)
-by_gpu = collections.defaultdict(lambda: [0, 0, []])
-down_by_gpu = collections.defaultdict(int)
-for line in out.splitlines():
-    mn = re.search(r"NodeName=(\\S+)", line)
-    ms = re.search(r"State=(\\S+)", line)
-    mc = re.search(r"CfgTRES=(\\S+)", line)
-    ma = re.search(r"AllocTRES=(\\S+)", line)
-    mf = re.search(r"AvailableFeatures=(\\S+)", line)
-    mgres = re.search(r"Gres=(\\S+)", line)
-    if not (mn and mc): continue
-    name = mn.group(1)
-    if part_nodes and name not in part_nodes: continue
-    mg = re.search(r"gres/gpu=(\\d+)", mc.group(1))
-    if not mg: continue
-    tot = int(mg.group(1))
-    ma_g = re.search(r"gres/gpu=(\\d+)", ma.group(1)) if ma else None
-    used = int(ma_g.group(1)) if ma_g else 0
-    free = max(0, tot - used)
-    st = ms.group(1) if ms else "?"
-    gpu = ""
-    if mgres:
-        mgt = re.search(r"gpu:([^:(,]+)", mgres.group(1))
-        if mgt and not mgt.group(1).isdigit():
-            gpu = mgt.group(1)
-    if not gpu and mf and mf.group(1) != "(null)":
-        gpu = mf.group(1).split(",")[0]
-    gpu = gpu or "gpu"
-    if any(b in st for b in ("DOWN", "DRAIN", "FAIL", "NOT_RESPONDING")):
-        down_by_gpu[gpu] += tot
-        continue
-    by_gpu[gpu][0] += free
-    by_gpu[gpu][1] += tot
-    if free > 0:
-        by_gpu[gpu][2].append(f"{{name}}:{{free}}/{{tot}}")
-for gpu in sorted(by_gpu, key=lambda g: (-by_gpu[g][0], g)):
-    f, t, nodes = by_gpu[gpu]
-    dn = f" (+{{down_by_gpu[gpu]}} down)" if down_by_gpu[gpu] else ""
-    nstr = ", ".join(nodes[:8]) + (f", +{{len(nodes)-8}} more" if len(nodes) > 8 else "")
-    print(f"  {{gpu:20s}} free={{f:2d}}/{{t:<3d}}{{dn:13s}} {{nstr}}")
-if not by_gpu:
-    print("  (no up GPU nodes found)")
-PY"""
-
-
-def build_dash_python(target_name: str, pattern: str | None) -> str:
-    nodes_py = build_nodes_python(target_name)
-    return f"""{nodes_py}
-/usr/bin/python3 - << 'PY'
-import os, re, subprocess
-pat = re.compile({pattern!r}) if {pattern!r} else None
-user = os.environ.get("USER", "galaharoni")
-
-def run(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True, check=False).stdout
-
-sq = run(["squeue", "-u", user, "-h", "-o", "%i|%j|%t|%M|%l|%N|%r|%b"])
-running, pending = [], []
-for ln in sq.splitlines():
-    cols = ln.split("|")
-    if len(cols) < 8: continue
-    jid, jname = cols[0], cols[1]
-    if pat and not (pat.search(jname) or pat.search(jid)): continue
-    if cols[2] == "R": running.append(cols)
-    else: pending.append(cols)
-
-stdout_map = {{}}
-for c in running[:20]:
-    sc = run(["scontrol", "show", "job", c[0]])
-    mo = re.search(r"StdOut=(\\S+)", sc)
-    if mo: stdout_map[c[0]] = mo.group(1)
-
-def parse_elapsed_sec(elap):
-    days = 0
-    if "-" in elap:
-        d, elap = elap.split("-", 1)
-        days = int(d)
-    parts = [int(p) for p in elap.split(":")]
-    if len(parts) == 2:
-        return days * 86400 + parts[0] * 60 + parts[1]
-    if len(parts) == 3:
-        return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
-    return 0
-
-def fmt_eta(sec):
-    if sec < 60: return f"~{{int(sec)}}s"
-    if sec < 3600: return f"~{{int(round(sec/60))}}m"
-    h, m = divmod(int(round(sec/60)), 60)
-    return f"~{{h}}h{{m:02d}}m"
-
-def log_progress(path, elap):
-    if not path or not os.path.isfile(path): return "(no log)"
-    try:
-        with open(path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            sz = f.tell()
-            f.seek(max(0, sz - 8192))
-            lines = [l.strip() for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()]
-    except OSError:
-        return "(unreadable)"
-    if not lines: return "(empty log)"
-    chosen = None
-    for l in reversed(lines[-40:]):
-        if "[PROGRESS]" in l:
-            chosen = l[l.find("[PROGRESS]"):]
-            break
-    if chosen is None:
-        for l in reversed(lines[-25:]):
-            if re.search(r"\\b(eta|ep|epoch|step|class|done|%|/\\d+)\\b", l, re.I):
-                chosen = l
-                break
-    if chosen is None:
-        chosen = lines[-1]
-    if "eta" not in chosen.lower():
-        m = re.search(r"\\b(?:ep(?:och)?|step|iter|class|done|task)?\\s*=?\\s*(\\d+)\\s*/\\s*(\\d+)\\b", chosen, re.I)
-        if m:
-            done, tot = int(m.group(1)), int(m.group(2))
-            esec = parse_elapsed_sec(elap)
-            if 0 < done < tot and esec >= 30:
-                rem = esec * (tot - done) / done
-                chosen = f"{{fmt_eta(rem)}} left | {{chosen}}"
-    return chosen[:95]
-
-print(f"Running ({{len(running)}}):")
-for c in running:
-    jid, jname, _, elap, lim, node = c[0], c[1], c[2], c[3], c[4], c[5]
-    prog = log_progress(stdout_map.get(jid, ""), elap)
-    print(f"  {{jid:10s}} {{jname:22s}} {{node:12s}} {{elap:>8s}}/{{lim:<8s}} | {{prog}}")
-if not running:
-    print("  (none)")
-
-if pending:
-    st_map = {{}}
-    for ln in run(["squeue", "-u", user, "-t", "PD", "--start", "-h", "-o", "%i|%S"]).splitlines():
-        if "|" in ln:
-            k, v = ln.split("|", 1)
-            st_map[k.strip()] = v.strip()
-    print(f"Pending ({{len(pending)}}):")
-    for c in pending:
-        jid, jname, _, _, lim, _, reason, tres = c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]
-        print(f"  {{jid:10s}} {{jname:22s}} start={{st_map.get(jid,'N/A'):19s}} lim={{lim:<8s}} {{tres}} {{reason}}")
-
-sa = run(["sacct", "-u", user, "-S", "now-24hours", "-n", "-P", "-X", "-o", "JobID,JobName,State,ExitCode,NodeList,Elapsed"])
-issues = []
-for ln in sa.splitlines():
-    cols = ln.split("|")
-    if len(cols) < 6: continue
-    jid, jname, st, ec, node, elap = cols[:6]
-    if pat and not (pat.search(jname) or pat.search(jid)): continue
-    if any(st.startswith(k) for k in ("FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY")):
-        tag = "TO" if st.startswith("TIMEOUT") else ("HW?" if elap.startswith("00:00:") else "FAIL")
-        issues.append(f"  [{{tag:4s}}] {{jid:10s}} {{jname:22s}} {{node:12s}} {{elap:>8s}} {{st}} ({{ec}})")
-if issues:
-    print(f"24h Issues ({{len(issues)}}, showing last 8):")
-    for l in issues[-8:]:
-        print(l)
-PY"""
-
-
-def build_status_command(pattern: str | None) -> str:
-    flt = f" | grep -E {shlex.quote('JOBID|' + pattern)}" if pattern else ""
-    sacct_flt = f" | grep -E {shlex.quote(pattern)}" if pattern else ""
-    return (
-        'echo "=== QUEUE ==="; '
-        f'squeue -u "$USER" -o "%.12i %.14P %.24j %.4t %.10M %.10l %.14R"{flt} || true; '
-        'echo "=== PENDING START ==="; '
-        f'squeue -u "$USER" -t PD --start -o "%.12i %.24j %.20S %.18R"{flt} || true; '
-        'echo "=== RECENT ISSUES (24h) ==="; '
-        'sacct -u "$USER" -S "$(date -d \'24 hours ago\' +%Y-%m-%dT%H:%M)" -n -X '
-        '-o JobID%12,JobName%24,State%14,ExitCode%8,NodeList%12,Elapsed%10 '
-        f'| grep -E "FAILED|PREEMPTED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|CANCELLED"{sacct_flt} | tail -n 20 || true'
-    )
-
-
-def parse_args(argv: list[str]) -> argparse.Namespace:
-    if argv and argv[0] in {"dash", "nodes"}:
-        argv = ["all", *argv]
-    elif not argv or argv[0] not in (*TARGETS, "all", "-h", "--help"):
-        argv = ["power", *argv]
-    parser = argparse.ArgumentParser(
-        prog="tau",
-        usage="tau [power|cs|tml|apdl|mass|all] ([-C DIR] [-c CMD | CMD ...] | dash [REGEX] | nodes | status [REGEX] | wait [OPTS] [JOB_OR_REGEX ...] | put|push LOCAL REMOTE | get|pull REMOTE LOCAL)",
-        description="Run a command, inspect/wait on SLURM jobs, or transfer files on a TAU HPC host.",
-        epilog=(
-            "Power is the default target (except 'tau dash' and 'tau nodes' which default to 'all'). "
-            "Use -c for shell syntax. Use 'dash [REGEX]' for a 1-screen ETA + VPN + free-GPU dashboard, "
-            "'nodes' for live free GPU inventory, 'status [REGEX]' for queue/failures, and "
-            "'wait [--interval 60] [--timeout 14400] [--no-fail-fast] [--fail-on-cancel] [--until-log REGEX] [JOB_OR_REGEX ...]' "
-            "(also supported on 'tau all wait') to block at zero LLM tokens."
-        ),
-    )
-    targets = parser.add_subparsers(dest="target", required=True)
-    for name in (*TARGETS, "all"):
-        target = targets.add_parser(name)
-        target.add_argument(
-            "-C",
-            "--directory",
-            metavar="DIR",
-            help="remote working directory (relative to the target's default directory)",
-        )
-        target.add_argument(
-            "-c",
-            "--shell-command",
-            metavar="COMMAND",
-            help="command interpreted by remote bash",
-        )
-        target.add_argument("command", nargs=argparse.REMAINDER)
-    args = parser.parse_args(argv)
-    if args.command[:1] == ["--"]:
-        args.command = args.command[1:]
-    if args.shell_command is not None and args.command:
-        parser.error("do not combine -c with a direct command")
-    if args.shell_command is None and not args.command:
-        parser.error("a command is required")
-    return args
-
-
-def working_directory(target: dict[str, object], requested: str | None) -> str:
-    base = target["base"]
-    if requested is None:
-        return str(base) if base else "$HOME"
-    path = PurePosixPath(requested)
-    if path.is_absolute() or not base:
-        return str(path)
-    return str(PurePosixPath(str(base), path))
-
-
-def build_remote_command(args: argparse.Namespace) -> str:
-    target = TARGETS[args.target]
-    directory = working_directory(target, args.directory)
-    if directory == "$HOME":
-        change_directory = 'cd -- "$HOME"'
-    else:
-        change_directory = f"cd -- {shlex.quote(directory)}"
-
-    command = args.shell_command
-    if command is None:
-        cmd_tokens = list(args.command)
-        if cmd_tokens[:1] == ["run"] and len(cmd_tokens) >= 2:
-            cmd_tokens = cmd_tokens[1:]
-        if cmd_tokens[:1] == ["status"] and len(cmd_tokens) <= 2 and args.target != "mass":
-            command = build_status_command(cmd_tokens[1] if len(cmd_tokens) == 2 else None)
-        elif len(cmd_tokens) == 1 and any(ch in cmd_tokens[0] for ch in " \t\n;&|><$`\"'()"):
-            command = cmd_tokens[0]
-        else:
-            command = "exec " + shlex.join(cmd_tokens)
-
-    statements = [str(target["setup"]), change_directory, command]
-    body = "; ".join(statement for statement in statements if statement)
-    if target.get("tcsh"):
-        b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
-        return f"""/bin/bash -lc 'eval "$(echo {b64} | base64 -d)"'"""
-    return f"/bin/bash -lc {shlex.quote(body)}"
-
-
-BAD_STATES = ("FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY")
-
-
-def strip_tset_lines(text: str) -> str:
-    return "\n".join(
-        ln for ln in text.splitlines() if not ln.startswith("tset: terminal attributes:")
-    )
-
-
-def run_ssh_passthrough(
-    command: list[str],
-    environment: dict[str, str],
-    filter_tset: bool = False,
-) -> int:
+def run_passthrough(cmd: list[str], env: dict[str, str], filter_tset: bool = False) -> int:
     if not filter_tset:
-        return subprocess.run(command, env=environment, check=False).returncode
-    proc = subprocess.Popen(
-        command,
-        env=environment,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
-    )
+        return subprocess.run(cmd, env=env, check=False).returncode
+    proc = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, text=True, errors="replace")
     assert proc.stderr is not None
     for line in proc.stderr:
         if not line.startswith("tset: terminal attributes:"):
@@ -451,402 +183,398 @@ def run_ssh_passthrough(
     return proc.wait()
 
 
-def run_remote_raw(
-    target: dict[str, object],
-    username: str,
-    ssh_opts: tuple[str, ...],
-    environment: dict[str, str],
-    shell_cmd: str,
-    timeout: int = 30,
-) -> subprocess.CompletedProcess[str]:
-    statements = [str(target["setup"]), shell_cmd]
-    body = "; ".join(s for s in statements if s)
-    if target.get("tcsh"):
-        b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
-        remote_cmd = f"""/bin/bash -lc 'eval "$(echo {b64} | base64 -d)"'"""
+def run_transfer(target_name: str, user: str, env: dict[str, str], mode: str, argv: list[str]) -> int:
+    is_put = mode == "put"
+    if not argv or argv[0] in ("-h", "--help"):
+        kind = "LOCAL_SRC [LOCAL_SRC2 ...] REMOTE_DST" if is_put else "REMOTE_SRC [REMOTE_SRC2 ...] LOCAL_DST"
+        print(f"usage: tau {target_name} {mode} {kind}\n\nMulti-file rsync -az --partial (auto mkdir -p on get; skips compressing .pt/.tar).")
+        return 0 if argv else 2
+    if len(argv) < 2:
+        print(f"tau {target_name} {mode}: expected SRC [SRC2 ...] DST", file=sys.stderr)
+        return 2
+    host, _, tcsh = TARGETS[target_name]
+    opts = ssh_opts_for(target_name)
+    sources, dst = argv[:-1], argv[-1]
+    use_rsync = bool(shutil.which("rsync"))
+
+    if is_put:
+        rdst = working_dir(target_name, user, dst)
+        if (dst.endswith("/") or len(sources) > 1) and not rdst.endswith("/"):
+            rdst += "/"
+        pair = [*sources, f"{user}@{host}:{rdst}"]
     else:
-        remote_cmd = f"/bin/bash -lc {shlex.quote(body)}"
-    cmd = ["sshpass", "-e", "ssh", *ssh_opts, f'{username}@{target["host"]}', remote_cmd]
-    try:
-        return subprocess.run(cmd, env=environment, capture_output=True, text=True, check=False, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        # Retry once bypassing a potentially wedged ControlMaster mux socket.
-        clean_opts: list[str] = []
-        i = 0
-        while i < len(ssh_opts):
-            if ssh_opts[i] == "-o" and i + 1 < len(ssh_opts):
-                if not ssh_opts[i + 1].startswith(("ControlMaster=", "ControlPath=", "ControlPersist=")):
-                    clean_opts.extend(["-o", ssh_opts[i + 1]])
-                i += 2
-            else:
-                clean_opts.append(ssh_opts[i])
-                i += 1
-        retry_cmd = [
-            "sshpass", "-e", "ssh", *clean_opts,
-            "-o", "ControlMaster=no", "-o", "ControlPath=none",
-            f'{username}@{target["host"]}', remote_cmd,
-        ]
-        try:
-            return subprocess.run(retry_cmd, env=environment, capture_output=True, text=True, check=False, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return subprocess.CompletedProcess(retry_cmd, 124, "", f"SSH timeout after {timeout}s ({target['host']})")
+        dp = Path(dst)
+        (dp if (len(sources) > 1 or dst.endswith("/") or dp.is_dir()) else dp.parent).mkdir(parents=True, exist_ok=True)
+        rspec = []
+        for i, src in enumerate(sources):
+            rp = working_dir(target_name, user, src)
+            if src.endswith("/") and not rp.endswith("/"):
+                rp += "/"
+            rspec.append(f":{rp}" if (use_rsync and i > 0) else f"{user}@{host}:{rp}")
+        pair = [*rspec, dst]
+
+    cmd = (
+        ["sshpass", "-e", "rsync", "-az", "--partial", f"--skip-compress={SKIP_COMPRESS_EXTS}",
+         "--exclude=.venv", "--exclude=__pycache__", "-e", shlex.join(["ssh", *opts]), *pair]
+        if use_rsync else ["sshpass", "-e", "scp", "-r", "-C", *opts, *pair]
+    )
+    return run_passthrough(cmd, env, filter_tset=tcsh)
 
 
-def build_until_log_snippet(until_log: str, job_ids: list[str], regex_str: str | None) -> str:
-    return f"""/usr/bin/python3 - << 'PY'
-import os, re, subprocess
-user = os.environ.get("USER", "galaharoni")
-log_pat = re.compile({until_log!r})
-job_ids = set({job_ids!r})
-name_pat = re.compile({regex_str!r}) if {regex_str!r} else None
-sq = subprocess.run(["squeue", "-u", user, "-t", "R", "-h", "-o", "%i|%j"], capture_output=True, text=True, check=False).stdout
-for ln in sq.splitlines():
-    if "|" not in ln: continue
-    jid, jname = ln.split("|", 1)
-    base_id = jid.split("_", 1)[0].split(".", 1)[0]
-    ok = (not job_ids and name_pat is None) or (jid in job_ids or base_id in job_ids) or (name_pat and (name_pat.search(jname) or name_pat.search(jid)))
-    if not ok: continue
-    sc = subprocess.run(["scontrol", "show", "job", jid], capture_output=True, text=True, check=False).stdout
-    mo = re.search(r"StdOut=(\\S+)", sc)
-    if not mo or not os.path.isfile(mo.group(1)): continue
-    try:
-        with open(mo.group(1), "rb") as f:
-            f.seek(0, os.SEEK_END)
-            sz = f.tell()
-            f.seek(max(0, sz - 32768))
-            tail = f.read().decode("utf-8", "replace")
-    except OSError:
-        continue
-    for line in reversed(tail.splitlines()):
-        if log_pat.search(line):
-            print(f"{{jid}}|{{jname}}|{{line[:200]}}")
-            break
-PY"""
+def parse_wait_selectors(target_names: list[str], selectors: list[str]) -> tuple[dict[str, list[str]], list[str]]:
+    multi = len(target_names) > 1
+    c_ids: dict[str, list[str]] = {c: [] for c in target_names}
+    pats: list[str] = []
+    for sel in selectors:
+        parts = [p.strip() for p in sel.split(",") if p.strip()]
+        if parts and all(re.fullmatch(r"(?:(cs|power):)?\d+(_\d+)?", p) for p in parts):
+            for p in parts:
+                if ":" in p:
+                    cn, jid = p.split(":", 1)
+                    if cn not in c_ids:
+                        raise ValueError(f"cluster '{cn}' not in target")
+                    c_ids[cn].append(jid)
+                elif multi:
+                    raise ValueError("prefix numeric IDs with 'cs:<id>'/'power:<id>', or use 'tau cs|power wait <ids>'")
+                else:
+                    c_ids[target_names[0]].append(p)
+        else:
+            pats.append(sel)
+    return c_ids, pats
 
 
-def run_wait(
-    target_names: list[str],
-    username: str,
-    environment: dict[str, str],
-    wait_argv: list[str],
-) -> int:
+def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list[str]) -> int:
     if "mass" in target_names:
         print("tau wait: not supported on mass (no SLURM)", file=sys.stderr)
         return 2
-    prog_target = "all" if len(target_names) > 1 else target_names[0]
-    wp = argparse.ArgumentParser(prog=f"tau {prog_target} wait")
-    wp.add_argument("--interval", type=int, default=60, help="poll interval in seconds (default: 60)")
+    multi = len(target_names) > 1
+    wp = argparse.ArgumentParser(prog=f"tau {'all' if multi else target_names[0]} wait")
+    wp.add_argument("--interval", type=int, default=60, help="poll interval seconds (default: 60)")
     wp.add_argument("--timeout", type=int, default=14400, help="max wait seconds before exit 124 (default: 14400)")
     wp.add_argument("--no-fail-fast", action="store_true", help="keep waiting even if one job fails")
-    wp.add_argument("--fail-on-cancel", action="store_true", help="treat CANCELLED jobs as failures (default: ignore)")
-    wp.add_argument("--until-log", metavar="REGEX", help="exit 0 immediately when any matching running job's log matches REGEX")
-    wp.add_argument("selectors", nargs="*", help="SLURM job IDs (comma/space separated) or a job-name regex")
-    wargs = wp.parse_args(wait_argv)
+    wp.add_argument("--fail-on-cancel", action="store_true", help="treat CANCELLED as failure")
+    wp.add_argument("--until-log", metavar="REGEX", help="exit 0 when job log(s) match REGEX")
+    wp.add_argument("--any", "--until-log-any", dest="any_log", action="store_true", help="exit on first --until-log match")
+    wp.add_argument("--no-auto-heal", action="store_true", help="disable auto ExcNodeList+release for [HW_PREFLIGHT_FAIL]")
+    wp.add_argument("selectors", nargs="*", help="job IDs (cs:<id>/power:<id> for 'all') or job-name regex")
+    wargs = wp.parse_args(argv)
 
     bad_states = BAD_STATES + (("CANCELLED",) if wargs.fail_on_cancel else ())
-    multi = len(target_names) > 1
+    try:
+        c_ids, pats = parse_wait_selectors(target_names, wargs.selectors)
+    except ValueError as exc:
+        print(f"tau {'all' if multi else target_names[0]} wait: {exc}", file=sys.stderr)
+        return 2
 
-    job_ids: list[str] = []
-    patterns: list[str] = []
-    for sel in wargs.selectors:
-        parts = [p.strip() for p in sel.split(",") if p.strip()]
-        if parts and all(re.fullmatch(r"\d+(_\d+)?", p) for p in parts):
-            job_ids.extend(parts)
-        else:
-            patterns.append(sel)
-    regex_str = "|".join(f"(?:{p})" for p in patterns) if patterns else None
-    regex = re.compile(regex_str) if regex_str else None
+    clusters = [c for c in target_names if c_ids[c]] if (any(c_ids.values()) and not pats) else list(target_names)
+    regex_str = "|".join(f"(?:{p})" for p in pats) if pats else None
+    if regex_str:
+        re.compile(regex_str)
     if wargs.until_log:
-        re.compile(wargs.until_log)  # validate regex upfront
+        re.compile(wargs.until_log)
 
-    start_mono = time.monotonic()
-    cluster_cfg = {name: (TARGETS[name], ssh_options_for(TARGETS[name])) for name in target_names}
+    explicit = {f"{c}:{j}" if multi else j for c in clusters for j in c_ids[c]}
+    key_of = lambda c, j: f"{c}:{j}" if multi else j
 
-    def fetch_start(cname: str) -> tuple[str, str]:
-        ctarget, copts = cluster_cfg[cname]
-        ts_res = run_remote_raw(ctarget, username, copts, environment, "date -d '2 minutes ago' +%Y-%m-%dT%H:%M:%S")
-        lines = [ln.strip() for ln in strip_tset_lines(ts_res.stdout).splitlines() if ln.strip()]
-        val = lines[-1] if ts_res.returncode == 0 and lines else datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        return cname, val
+    def get_start(c: str) -> tuple[str, str]:
+        r = run_ssh_raw(c, user, env, wrap_shell(c, user, "date -d '2 minutes ago' +%Y-%m-%dT%H:%M:%S"))
+        lns = [l.strip() for l in strip_tset(r.stdout).splitlines() if l.strip()]
+        return c, (lns[-1] if r.returncode == 0 and lns else datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"))
 
-    with ThreadPoolExecutor(max_workers=len(target_names)) as pool:
-        sacct_starts = dict(pool.map(fetch_start, target_names))
+    with ThreadPoolExecutor(max_workers=len(clusters)) as pool:
+        sacct_starts = dict(pool.map(get_start, clusters))
 
-    tracked_ids: set[str] = set()
-    baseline_bad_ids: set[str] | None = None
-    last_sig: str | None = None
-    ssh_failures = 0
-    seen_any = False
+    tracked: dict[str, set[str]] = {c: set() for c in clusters}
+    baseline_bad: set[str] | None = None
+    log_hits: dict[str, str] = {}
+    last_sig, ssh_errs, seen_any, t0 = None, 0, False, time.monotonic()
 
-    def matches(jid: str, jname: str) -> bool:
-        base_id = jid.split("_", 1)[0].split(".", 1)[0]
-        if job_ids and (jid in job_ids or base_id in job_ids):
-            return True
-        if regex and (regex.search(jname) or regex.search(jid)):
-            return True
-        return not job_ids and regex is None
+    def poll_one(c: str) -> tuple[str, subprocess.CompletedProcess[str]]:
+        cfg = {
+            "job_ids": c_ids[c], "tracked": sorted(tracked[c]), "regex": regex_str,
+            "bad_states": list(bad_states), "sacct_start": sacct_starts[c],
+            "until_log": wargs.until_log, "auto_heal": not wargs.no_auto_heal, "base_dir": working_dir(c, user, None),
+        }
+        return c, run_helper(c, user, env, "poll", cfg)
 
-    def key_for(cname: str, jid: str) -> str:
-        return f"{cname}:{jid}" if multi else jid
-
-    until_snippet = build_until_log_snippet(wargs.until_log, job_ids, regex_str) if wargs.until_log else None
-
-    def poll_cluster(cname: str) -> tuple[str, subprocess.CompletedProcess[str]]:
-        ctarget, copts = cluster_cfg[cname]
-        sq_cmd = 'squeue -u "$USER" -h -o "%i|%j|%t|%M|%l|%N|%r" 2>/dev/null || true'
-        if job_ids and not regex:
-            jlist = shlex.quote(",".join(sorted(set(job_ids))))
-            sa_cmd = f'sacct -j {jlist} -n -P -X -o JobID,JobName,State,ExitCode,NodeList,Elapsed 2>/dev/null || true'
-        else:
-            sa_cmd = (
-                f'sacct -u "$USER" -S {shlex.quote(sacct_starts[cname])} -n -P -X '
-                '-o JobID,JobName,State,ExitCode,NodeList,Elapsed 2>/dev/null || true'
-            )
-        probe = f'echo "__SQ__"; {sq_cmd}; echo "__SA__"; {sa_cmd}'
-        if until_snippet:
-            probe += f'; echo "__LOG__"; {until_snippet}'
-        return cname, run_remote_raw(ctarget, username, copts, environment, probe)
+    def dump_fail_tails(rows: list[list[str]]) -> None:
+        by_c: dict[str, list[str]] = {}
+        for row in rows[:3]:
+            c, j = (row[0].split(":", 1) if (multi and ":" in row[0]) else (clusters[0], row[0]))
+            by_c.setdefault(c, []).append(j)
+        if by_c:
+            print("=== FAILURE LOG TAILS (last 15 lines) ===", file=sys.stderr, flush=True)
+            for c, jids in by_c.items():
+                r = run_helper(c, user, env, "logs", {
+                    "targets": jids, "lines": 15, "head": False, "err": False,
+                    "verbose": True, "base_dir": working_dir(c, user, None),
+                }, timeout=20)
+                if out := strip_tset(r.stdout).strip():
+                    print(out, file=sys.stderr, flush=True)
 
     while True:
-        if multi:
-            with ThreadPoolExecutor(max_workers=len(target_names)) as pool:
-                results = list(pool.map(poll_cluster, target_names))
-        else:
-            results = [poll_cluster(target_names[0])]
+        with ThreadPoolExecutor(max_workers=len(clusters)) as pool:
+            results = list(pool.map(poll_one, clusters))
 
-        ssh_err: str | None = None
-        for cname, res in results:
-            if res.returncode != 0 or "__SQ__" not in res.stdout:
-                err_tail = strip_tset_lines(res.stderr or res.stdout).strip().splitlines()[-1:] or ["unknown SSH error"]
-                ssh_err = f"{cname}: {err_tail[0]}"
+        parsed: list[tuple[str, dict]] = []
+        ssh_err = None
+        for c, res in results:
+            try:
+                if res.returncode != 0:
+                    raise ValueError(strip_tset(res.stderr or res.stdout).strip().splitlines()[-1])
+                parsed.append((c, json.loads(strip_tset(res.stdout).strip())))
+            except Exception as exc:
+                ssh_err = f"{c}: {exc or 'SSH error'}"
                 break
-        if ssh_err is not None:
-            ssh_failures += 1
-            print(f"[tau wait] SSH error ({ssh_failures}/3): {ssh_err}", file=sys.stderr, flush=True)
-            if ssh_failures >= 3:
-                print("[tau wait] Aborting: SSH/VPN unreachable (check vpn-connect.py --status).", file=sys.stderr)
+        if ssh_err:
+            ssh_errs += 1
+            print(f"[tau wait] SSH error ({ssh_errs}/3): {ssh_err}", file=sys.stderr, flush=True)
+            if ssh_errs >= 3:
+                print("[tau wait] Aborting: SSH/VPN unreachable (check 'tau vpn status').", file=sys.stderr)
                 return 3
             time.sleep(min(15, max(5, wargs.interval)))
             continue
-        ssh_failures = 0
+        ssh_errs = 0
 
-        active: list[list[str]] = []
-        active_keys: set[str] = set()
-        bad_rows: list[list[str]] = []
-        done_rows: list[list[str]] = []
-        cancelled_rows: list[list[str]] = []
-        log_hits: list[str] = []
-        raw_bad_keys: set[str] = set()
+        active, done, bad, cancelled, done_keys, raw_bad = [], [], [], [], set(), set()
+        for c, data in parsed:
+            for h in data.get("healed", []):
+                print(f"[tau wait] Auto-excluded {h['node']} and released job {key_of(c, h['id'])}", file=sys.stderr, flush=True)
+            for jid, line in data.get("log_hits", {}).items():
+                log_hits[key_of(c, jid)] = f"{c}:{line}" if multi else line
+            for row in data["active"]:
+                tracked[c].add(row[0])
+                seen_any = True
+                active.append([key_of(c, row[0]), *row[1:]])
+            for row in data["done"]:
+                k = key_of(c, row[0])
+                done_keys.add(k)
+                done.append([k, *row[1:]])
+            for row in data["bad"]:
+                k = key_of(c, row[0])
+                raw_bad.add(k)
+                if baseline_bad is None or k not in baseline_bad:
+                    bad.append([k, *row[1:]])
+            for row in data["cancelled"]:
+                cancelled.append([key_of(c, row[0]), *row[1:]])
 
-        for cname, res in results:
-            stdout_clean = res.stdout
-            log_part = ""
-            if until_snippet and "__LOG__" in stdout_clean:
-                stdout_clean, _, log_part = stdout_clean.partition("__LOG__")
-                for ln in log_part.splitlines():
-                    if "|" in ln:
-                        log_hits.append(f"{cname}:{ln}" if multi else ln)
+        if baseline_bad is None:
+            baseline_bad = set() if explicit else raw_bad
+            if not explicit:
+                bad = []
 
-            sq_part, _, sa_part = stdout_clean.partition("__SA__")
-            sq_lines = [ln.strip() for ln in sq_part.replace("__SQ__", "").splitlines() if "|" in ln]
-            sa_lines = [ln.strip() for ln in sa_part.splitlines() if "|" in ln]
-
-            for ln in sq_lines:
-                cols = ln.split("|")
-                if len(cols) >= 7 and matches(cols[0], cols[1]):
-                    k = key_for(cname, cols[0])
-                    row = [k, *cols[1:]]
-                    active.append(row)
-                    active_keys.add(k)
-                    tracked_ids.add(k)
-                    seen_any = True
-
-            for ln in sa_lines:
-                cols = ln.split("|")
-                if len(cols) < 6:
-                    continue
-                jid, jname, state = cols[0], cols[1], cols[2].split()[0]
-                k = key_for(cname, jid)
-                if not (k in tracked_ids or matches(jid, jname)):
-                    continue
-                if k in active_keys:
-                    continue  # Requeued / still running
-                row = [k, *cols[1:]]
-                if any(state.startswith(b) for b in bad_states):
-                    raw_bad_keys.add(k)
-                    if baseline_bad_ids is None or k not in baseline_bad_ids:
-                        bad_rows.append(row)
-                elif state == "COMPLETED":
-                    done_rows.append(row)
-                elif state.startswith("CANCELLED"):
-                    cancelled_rows.append(row)
-
-        if baseline_bad_ids is None:
-            baseline_bad_ids = set() if job_ids else raw_bad_keys
-            if not job_ids:
-                bad_rows = []
-
-        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S UTC")
-        sig = f"act={len(active)}:{sorted((c[0], c[2]) for c in active)}|done={len(done_rows)}|bad={len(bad_rows)}|can={len(cancelled_rows)}"
+        sig = f"{len(active)}:{sorted((r[0], r[2]) for r in active)}|{len(done)}|{len(bad)}|{len(cancelled)}|{len(log_hits)}"
         if sig != last_sig:
-            st_counts: dict[str, int] = {}
-            for c in active:
-                st_counts[c[2]] = st_counts.get(c[2], 0) + 1
-            st_str = ",".join(f"{k}={v}" for k, v in sorted(st_counts.items())) or "none"
-            can_str = f" cancelled={len(cancelled_rows)}" if cancelled_rows else ""
-            print(
-                f"[tau wait {now_utc}] active={len(active)} ({st_str}) completed={len(done_rows)} bad={len(bad_rows)}{can_str}",
-                flush=True,
+            st_cnt: dict[str, int] = {}
+            for r in active:
+                st_cnt[r[2]] = st_cnt.get(r[2], 0) + 1
+            st_s = ",".join(f"{k}={v}" for k, v in sorted(st_cnt.items())) or "none"
+            extra = (f" cancelled={len(cancelled)}" if cancelled else "") + (
+                f" log={len(log_hits)}/{len(explicit)}" if (wargs.until_log and len(explicit) > 1) else ""
             )
+            now = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S UTC")
+            print(f"[tau wait {now}] active={len(active)} ({st_s}) completed={len(done)} bad={len(bad)}{extra}", file=sys.stderr, flush=True)
             last_sig = sig
 
         if log_hits:
-            print(f"=== LOG MILESTONE MATCHED ({wargs.until_log}) ===", flush=True)
-            for hit in log_hits[:20]:
-                print("  " + hit, flush=True)
-            return 0
+            need_all = len(explicit) > 1 and not wargs.any_log and not pats
+            if (not need_all) or all(k in log_hits or k in done_keys for k in explicit):
+                print(f"=== LOG MILESTONE MATCHED ({wargs.until_log}) ===", file=sys.stderr, flush=True)
+                for h in list(log_hits.values())[:20]:
+                    print(h, flush=True)
+                return 0
 
-        if bad_rows and not wargs.no_fail_fast:
-            print("=== FAILURES DETECTED ===", flush=True)
-            for c in bad_rows[-20:]:
-                print(" | ".join(c), flush=True)
+        if bad and (not wargs.no_fail_fast or not active):
+            print(f"=== {'FAILURES DETECTED' if active else 'COMPLETED WITH FAILURES'} ===", file=sys.stderr, flush=True)
+            print("\n".join(" | ".join(r) for r in bad[-20:]), file=sys.stderr, flush=True)
+            dump_fail_tails(bad[-20:])
             if active:
-                print(f"=== STILL ACTIVE ({len(active)}) ===", flush=True)
-                for c in active[:20]:
-                    print(" | ".join(c), flush=True)
+                print(f"=== STILL ACTIVE ({len(active)}) ===", file=sys.stderr, flush=True)
+                print("\n".join(" | ".join(r) for r in active[:20]), file=sys.stderr, flush=True)
             return 1
 
         if not active:
-            if bad_rows:
-                print("=== COMPLETED WITH FAILURES ===", flush=True)
-                for c in bad_rows[-20:]:
-                    print(" | ".join(c), flush=True)
-                return 1
-            if not seen_any and not done_rows and not cancelled_rows and not job_ids:
-                print("[tau wait] No matching active or recent jobs found.", flush=True)
+            if not (seen_any or done or cancelled or explicit):
+                print("[tau wait] No matching active or recent jobs found.", file=sys.stderr, flush=True)
                 return 0
-            can_note = f", {len(cancelled_rows)} cancelled" if cancelled_rows else ""
-            print(f"=== ALL DONE ({len(done_rows)} completed{can_note}) ===", flush=True)
-            for c in done_rows[-20:]:
-                print(" | ".join(c), flush=True)
-            if cancelled_rows:
-                print(f"=== CANCELLED ({len(cancelled_rows)}) ===", flush=True)
-                for c in cancelled_rows[-10:]:
-                    print(" | ".join(c), flush=True)
+            can_note = f", {len(cancelled)} cancelled" if cancelled else ""
+            print(f"=== ALL DONE ({len(done)} completed{can_note}) ===", file=sys.stderr, flush=True)
+            if done:
+                print("\n".join(" | ".join(r) for r in done[-20:]), flush=True)
+            if cancelled:
+                print(f"=== CANCELLED ({len(cancelled)}) ===\n" + "\n".join(" | ".join(r) for r in cancelled[-10:]), file=sys.stderr, flush=True)
             return 0
 
-        elapsed = time.monotonic() - start_mono
+        elapsed = time.monotonic() - t0
         if elapsed >= wargs.timeout:
-            print(f"[tau wait] Timeout after {int(elapsed)}s; {len(active)} jobs still active:", flush=True)
-            for c in active[:25]:
-                print(" | ".join(c), flush=True)
+            print(f"[tau wait] Timeout after {int(elapsed)}s; {len(active)} jobs still active:", file=sys.stderr, flush=True)
+            print("\n".join(" | ".join(r) for r in active[:25]), file=sys.stderr, flush=True)
             return 124
+        time.sleep(min(wargs.interval, max(1, int(wargs.timeout - elapsed))))
 
-        sleep_for = min(wargs.interval, max(1, int(wargs.timeout - elapsed)))
-        time.sleep(sleep_for)
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    if argv and argv[0] in {"vpn", "template"}:
+        return argparse.Namespace(target=argv[0], directory=None, shell_command=None, command=argv[1:], passthrough=False)
+    if argv and argv[0] == "dash":
+        argv = ["all", *argv]
+
+    p = argparse.ArgumentParser(
+        prog="tau",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage=(
+            "tau vpn [status|<6-DIGIT-OTP>] | tau template <power|cs> | tau dash [REGEX]\n"
+            "       tau <all|cs|power> (dash [REGEX] | wait [OPTS] [SEL ...])\n"
+            "       tau <power|cs|tml|apdl|mass> (status|logs|requeue|put|get ... | [-C DIR] [-c CMD | [--] CMD ...])"
+        ),
+        description="TAU HPC CLI: SSH transport, VPN, dashboards, Slurm wait/logs/requeue, templates, and rsync.",
+        epilog=(
+            "Subcommands:\n"
+            "  tau vpn [status|<OTP>]           Check VPN uptime/24h cutoff or connect with 6-digit OTP\n"
+            "  tau template <power|cs>          Print verified .sbatch template (with self-healing CS preflight)\n"
+            "  tau dash [REGEX]                 Local GPU + VPN + CS & Power free GPUs/quota/RAM/CPU + running ETAs\n"
+            "  tau <t> status [ID|REGEX ...]    Queue, pending start times, and sacct/24h issues\n"
+            "  tau <t> logs [-n 40] <ID...>     Job StdOut/StdErr via scontrol+sacct (raw stdout for single job)\n"
+            "  tau <t> wait [OPTS] [SEL ...]    Zero-token wait (0=done, 1=fail+tail, 124=timeout, 3=VPN, 130=SIGINT)\n"
+            "  tau <t> requeue <ID> [--exclude] Safely requeuehold, update ExcNodeList while PENDING, and release\n"
+            "  tau <t> put|get SRC... DST       Multi-file rsync (auto mkdir -p on get; skips compressing .pt/.tar)\n"
+            "  tau <t> [--] CMD ...             Run native remote Unix/Slurm commands (sbatch, scancel, tail, find...)\n\n"
+            "Target <t> is required (power, cs, tml, apdl, mass, all). Progress/errors go to stderr; data to stdout."
+        ),
+    )
+    subs = p.add_subparsers(dest="target", required=True)
+    for name in (*TARGETS, "all"):
+        sp = subs.add_parser(name)
+        sp.add_argument("-C", "--directory", metavar="DIR", help="remote working dir (relative to target default)")
+        sp.add_argument("-c", "--shell-command", metavar="COMMAND", help="command interpreted by remote bash")
+        sp.add_argument("command", nargs=argparse.REMAINDER)
+    args = p.parse_args(argv)
+    args.passthrough = args.command[:1] == ["--"]
+    if args.passthrough:
+        args.command = args.command[1:]
+    if args.shell_command is not None and args.command:
+        p.error("do not combine -c with a direct command")
+    if args.shell_command is None and not args.command:
+        p.error("a command is required")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    saved = load_saved_env() if not os.environ.get("TAU_PASSWORD") else {}
+
+    if args.target == "vpn":
+        vpn = SCRIPT_DIR / "vpn-connect.py"
+        vargv = ["--status"] if (not args.command or args.command == ["status"]) else args.command
+        return subprocess.run([sys.executable, str(vpn), *vargv], check=False).returncode
+    if args.target == "template":
+        tp = argparse.ArgumentParser(prog="tau template", description="Print verified SLURM .sbatch template.")
+        tp.add_argument("cluster", choices=("power", "cs"))
+        saved = load_saved_env()
+        merged_env = {**saved, **os.environ}
+        text = (SCRIPT_DIR / "templates" / f"{tp.parse_args(args.command).cluster}.sbatch").read_text(encoding="utf-8")
+        text = (
+            text.replace("galaharoni", merged_env.get("TAU_USERNAME", "galaharoni"))
+            .replace("gpu-tad-wolf_v2", merged_env.get("TAU_POWER_ACCOUNT", "gpu-tad-wolf_v2"))
+            .replace("0.25_656c_40g", merged_env.get("TAU_POWER_QOS", "0.25_656c_40g"))
+        )
+        print(text, end="")
+        return 0
+
+    saved = load_saved_env()
     password = os.environ.get("TAU_PASSWORD") or saved.get("TAU_PASSWORD")
-    username = os.environ.get("TAU_USERNAME") or saved.get("TAU_USERNAME") or "galaharoni"
-    if not password:
-        print("tau: TAU_PASSWORD is not set", file=sys.stderr)
+    user = os.environ.get("TAU_USERNAME") or saved.get("TAU_USERNAME") or "galaharoni"
+    if not password or not user:
+        print("tau: TAU_USERNAME / TAU_PASSWORD not set", file=sys.stderr)
         return 2
-    if not username:
-        print("tau: TAU_USERNAME is empty", file=sys.stderr)
-        return 2
+    env = {**saved, **os.environ, "SSHPASS": password}
 
-    environment = os.environ.copy()
-    environment["SSHPASS"] = password
+    sub = args.command[0] if (args.shell_command is None and not args.passthrough and args.command) else None
+    rest = args.command[1:] if sub else []
 
-    if args.shell_command is None and args.command[:1] in (["dash"], ["nodes"]):
-        mode = args.command[0]
-        pat = args.command[1] if mode == "dash" and len(args.command) >= 2 else None
+    if sub == "dash":
         if args.target == "mass":
-            print(f"tau {mode}: not supported on mass", file=sys.stderr)
+            print("tau dash: not supported on mass", file=sys.stderr)
             return 2
-        cluster_list = ["cs", "power"] if args.target == "all" else [args.target]
-
-        def probe_cluster(cname: str) -> subprocess.CompletedProcess[str]:
-            ctarget = TARGETS[cname]
-            cs_opts = ssh_options_for(ctarget)
-            script = build_dash_python(cname, pat) if mode == "dash" else build_nodes_python(cname)
-            return run_remote_raw(ctarget, username, cs_opts, environment, script)
-
-        with ThreadPoolExecutor(max_workers=len(cluster_list) + 2) as pool:
-            gpu_fut = pool.submit(local_gpu_line)
-            vpn_fut = pool.submit(vpn_status_line)
-            cluster_futs = {cname: pool.submit(probe_cluster, cname) for cname in cluster_list}
-            print(gpu_fut.result())
-            print(vpn_fut.result())
+        dp = argparse.ArgumentParser(prog=f"tau {args.target} dash")
+        dp.add_argument("pattern", nargs="?", help="optional job-name/ID regex filter")
+        pat = dp.parse_args(rest).pattern
+        clusters = ["cs", "power"] if args.target == "all" else [args.target]
+        with ThreadPoolExecutor(max_workers=len(clusters) + 2) as pool:
+            gpu_f, vpn_f = pool.submit(local_gpu_line), pool.submit(vpn_status_line)
+            cfuts = {c: pool.submit(run_helper, c, user, env, "dash", {"is_power": c == "power", "pattern": pat}) for c in clusters}
+            print(gpu_f.result())
+            print(vpn_f.result())
             rc = 0
-            for cname in cluster_list:
-                ctarget = TARGETS[cname]
-                print(f"\n=== TAU {cname.upper()} ({ctarget['host']}) ===")
-                res = cluster_futs[cname].result()
-                if res.returncode != 0:
-                    rc = res.returncode
-                    err = strip_tset_lines(res.stderr or res.stdout).strip().splitlines()
-                    print(f"  ERROR: {err[-1] if err else 'SSH failed'}")
+            for c in clusters:
+                print(f"\n=== TAU {c.upper()} ({TARGETS[c][0]}) ===")
+                r = cfuts[c].result()
+                if r.returncode != 0:
+                    rc = r.returncode
+                    err = strip_tset(r.stderr or r.stdout).strip().splitlines()
+                    print(f"  ERROR ({c}): {err[-1] if err else 'SSH failed'}", file=sys.stderr)
                 else:
-                    print(strip_tset_lines(res.stdout).rstrip())
+                    print(strip_tset(r.stdout).rstrip())
         return rc
 
     if args.target == "all":
-        if args.shell_command is None and args.command[:1] == ["wait"]:
-            return run_wait(["cs", "power"], username, environment, args.command[1:])
-        print("tau all: only supports 'dash', 'nodes', and 'wait'", file=sys.stderr)
+        if sub == "wait":
+            return run_wait(["cs", "power"], user, env, rest)
+        print("tau all: only supports 'dash' and 'wait'", file=sys.stderr)
         return 2
 
-    target = TARGETS[args.target]
-    ssh_opts = ssh_options_for(target)
+    if sub == "wait":
+        return run_wait([args.target], user, env, rest)
+    if sub == "status":
+        if args.target == "mass":
+            print("tau status: not supported on mass", file=sys.stderr)
+            return 2
+        sp = argparse.ArgumentParser(prog=f"tau {args.target} status", description="Queue, pending starts, and sacct/24h issues.")
+        sp.add_argument("selectors", nargs="*", help="optional job IDs or job-name regexes")
+        ids, rgx = split_selectors(sp.parse_args(rest).selectors)
+        return emit_result(run_helper(args.target, user, env, "status", {"job_ids": ids, "regex": rgx}))
+    if sub == "logs":
+        lp = argparse.ArgumentParser(prog=f"tau {args.target} logs", description="Show StdOut/StdErr for Slurm job IDs or active job regex.")
+        lp.add_argument("-n", "--lines", dest="lines", type=int, default=40, help="lines to show (default: 40)")
+        lp.add_argument("--head", action="store_true", help="show first N lines")
+        lp.add_argument("--err", action="store_true", help="read StdErr instead of StdOut")
+        lp.add_argument("-v", "--verbose", action="store_true", help="always print header even for single job")
+        lp.add_argument("targets", nargs="+", help="job ID(s) or active job-name regex")
+        la = lp.parse_args(rest)
+        return emit_result(run_helper(args.target, user, env, "logs", {
+            "targets": la.targets, "lines": la.lines, "head": la.head, "err": la.err,
+            "verbose": la.verbose, "base_dir": working_dir(args.target, user, args.directory),
+        }))
+    if sub == "requeue":
+        if args.target == "mass":
+            print("tau requeue: not supported on mass", file=sys.stderr)
+            return 2
+        rp = argparse.ArgumentParser(prog=f"tau {args.target} requeue", description="Requeuehold, update ExcNodeList while PENDING, and release.")
+        rp.add_argument("job_id")
+        rp.add_argument("--exclude", help="comma-separated node(s) to exclude (default: current NodeList)")
+        ra = rp.parse_args(rest)
+        return emit_result(run_helper(args.target, user, env, "requeue", {"job_id": ra.job_id, "exclude": ra.exclude}, timeout=45))
+    if sub in {"put", "get"}:
+        return run_transfer(args.target, user, env, sub, rest)
+    if sub == "cancel":
+        print(f"tau {args.target}: use 'tau {args.target} scancel ...' (bare 'cancel' invokes CUPS).", file=sys.stderr)
+        return 2
+    if sub == "ssh":
+        print(f"tau {args.target}: do not nest 'ssh'; run 'tau {args.target} -c CMD' or 'tau {args.target} CMD' directly.", file=sys.stderr)
+        return 2
 
-    if args.shell_command is None and args.command[:1] == ["wait"]:
-        return run_wait([args.target], username, environment, args.command[1:])
-
-    if args.shell_command is None and len(args.command) == 3 and args.command[0] in {"put", "get", "push", "pull"}:
-        mode, src, dst = args.command
-        is_put = mode in {"put", "push"}
-        if is_put:
-            remote_path = working_directory(target, dst)
-            if dst.endswith("/") and not remote_path.endswith("/"):
-                remote_path += "/"
-            pair = [src, f'{username}@{target["host"]}:{remote_path}']
-        else:
-            remote_path = working_directory(target, src)
-            if src.endswith("/") and not remote_path.endswith("/"):
-                remote_path += "/"
-            pair = [f'{username}@{target["host"]}:{remote_path}', dst]
-        if shutil.which("rsync"):
-            ssh_cmd = shlex.join(["ssh", *ssh_opts])
-            command = [
-                "sshpass",
-                "-e",
-                "rsync",
-                "-az",
-                "--partial",
-                "--exclude=.venv",
-                "--exclude=__pycache__",
-                "-e",
-                ssh_cmd,
-                *pair,
-            ]
-        else:
-            command = ["sshpass", "-e", "scp", "-r", "-C", *ssh_opts, *pair]
-        return run_ssh_passthrough(command, environment, filter_tset=bool(target.get("tcsh")))
-
-    command = [
-        "sshpass",
-        "-e",
-        "ssh",
-        *ssh_opts,
-        f'{username}@{target["host"]}',
-        build_remote_command(args),
-    ]
-    return run_ssh_passthrough(command, environment, filter_tset=bool(target.get("tcsh")))
+    # Generic remote command execution (sbatch, scancel, tail, head, find, etc.)
+    cmd = args.shell_command
+    if cmd is None:
+        toks = list(args.command)
+        cmd = toks[0] if (len(toks) == 1 and not args.passthrough and any(c in toks[0] for c in " \t\n;&|><$`\"'()")) else "exec " + shlex.join(toks)
+    host, _, tcsh = TARGETS[args.target]
+    ssh_cmd = ["sshpass", "-e", "ssh", *ssh_opts_for(args.target), f"{user}@{host}", wrap_shell(args.target, user, cmd, working_dir(args.target, user, args.directory))]
+    return run_passthrough(ssh_cmd, env, filter_tset=tcsh)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)
