@@ -21,7 +21,4 @@ cask "rectangle"
 cask "tailscale-app"
 cask "vlc"
 
-cask "grok-build"
-cask "copilot-cli"
-
 cask "gcloud-cli"
