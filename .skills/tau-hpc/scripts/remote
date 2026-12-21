@@ -21,19 +21,15 @@ import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BAD_STATES = ("FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY")
-SLURM_SUBS = {"dash", "wait", "status", "logs", "requeue"}
 RSYNC_EXCLUDES = (".venv", "__pycache__", ".git", ".pytest_cache", ".ruff_cache", ".mypy_cache")
 SKIP_COMPRESS_EXTS = (
     "pt/pth/ckpt/safetensors/bin/npz/npy/tar/gz/tgz/bz2/xz/zst/zip/png/jpg/jpeg/mp4/webm/parquet"
 )
 
 # (host, default_base_template, uses_tcsh)
-TARGETS: dict[str, tuple[str, str | None, bool]] = {
+TARGETS: dict[str, tuple[str, str, bool]] = {
     "power": ("slurmlogin.tau.ac.il", "/scratch300/{user}", False),
     "cs": ("slurm-client.cs.tau.ac.il", "/specific/scratches/scratch/{user}", True),
-    "tml": ("slurm-client.cs.tau.ac.il", "/home/sharifm/teaching/tml-0368-4075/{user}", True),
-    "apdl": ("slurm-client.cs.tau.ac.il", "/home/yandex/APDL2526a/{user}", True),
-    "mass": ("rack-mad-01.cs.tau.ac.il", None, True),
 }
 
 
@@ -67,12 +63,11 @@ def ssh_opts_for(target_name: str, use_mux: bool = True) -> tuple[str, ...]:
 
 
 def working_dir(target_name: str, user: str, requested: str | None) -> str:
-    _, base_tpl, _ = TARGETS[target_name]
-    base = base_tpl.format(user=user) if base_tpl else None
+    base = TARGETS[target_name][1].format(user=user)
     if requested is None:
-        return base or "$HOME"
+        return base
     p = PurePosixPath(requested)
-    return str(p) if (p.is_absolute() or not base) else str(PurePosixPath(base, p))
+    return str(p) if p.is_absolute() else str(PurePosixPath(base, p))
 
 
 def strip_tset(text: str) -> str:
@@ -81,9 +76,14 @@ def strip_tset(text: str) -> str:
 
 def wrap_shell(target_name: str, user: str, cmd: str, cd_dir: str | None = None) -> str:
     _, _, tcsh = TARGETS[target_name]
-    parts = [f'export HOME=/scratch300/{user}; export PATH="$HOME/.local/bin:$PATH"'] if target_name == "power" else []
+    parts = [f"export HOME=/scratch300/{user}"] if target_name == "power" else []
+    parts.append('export PATH="$HOME/.local/bin:$PATH"')
     if cd_dir is not None:
-        parts.append('cd -- "$HOME"' if cd_dir == "$HOME" else f"cd -- {shlex.quote(cd_dir)}")
+        if cd_dir == "$HOME":
+            parts.append('cd -- "$HOME"')
+        else:
+            q = shlex.quote(cd_dir)
+            parts.append(f"mkdir -p -- {q} && cd -- {q}")
     parts.append(cmd)
     body = "; ".join(parts)
     if tcsh:
@@ -194,18 +194,18 @@ def run_passthrough(cmd: list[str], env: dict[str, str], filter_tset: bool = Fal
 
 
 def run_transfer(target_name: str, user: str, env: dict[str, str], mode: str, argv: list[str]) -> int:
-    is_put = mode == "put"
+    is_put = mode in ("put", "push")
+    verb = "put" if is_put else "get"
     if not argv or argv[0] in ("-h", "--help"):
         kind = "LOCAL_SRC [LOCAL_SRC2 ...] REMOTE_DST" if is_put else "REMOTE_SRC [REMOTE_SRC2 ...] LOCAL_DST"
-        print(f"usage: tau {target_name} {mode} {kind}\n\nMulti-file rsync -az --partial (auto mkdir -p on get; skips .git/.venv/caches & .pt/.tar compression).")
+        print(f"usage: tau {target_name} {verb} {kind}\n\nMulti-file rsync -az --partial (auto --mkpath on put, mkdir -p on get; skips .git/.venv/caches & .pt/.tar compression).")
         return 0 if argv else 2
     if len(argv) < 2:
-        print(f"tau {target_name} {mode}: expected SRC [SRC2 ...] DST", file=sys.stderr)
+        print(f"tau {target_name} {verb}: expected SRC [SRC2 ...] DST", file=sys.stderr)
         return 2
     host, _, tcsh = TARGETS[target_name]
     opts = ssh_opts_for(target_name)
     sources, dst = list(argv[:-1]), argv[-1]
-    use_rsync = bool(shutil.which("rsync"))
 
     if is_put:
         rdst = working_dir(target_name, user, dst)
@@ -230,15 +230,177 @@ def run_transfer(target_name: str, user: str, env: dict[str, str], mode: str, ar
             rp = working_dir(target_name, user, src)
             if src.endswith("/") and not rp.endswith("/"):
                 rp += "/"
-            rspec.append(f":{rp}" if (use_rsync and i > 0) else f"{user}@{host}:{rp}")
+            rspec.append(f":{rp}" if i > 0 else f"{user}@{host}:{rp}")
         pair = [*rspec, dst]
 
-    if use_rsync:
-        excl = [f"--exclude={e}" for e in RSYNC_EXCLUDES]
-        cmd = ["sshpass", "-e", "rsync", "-az", "--partial", f"--skip-compress={SKIP_COMPRESS_EXTS}", *excl, "-e", shlex.join(["ssh", *opts]), *pair]
-    else:
-        cmd = ["sshpass", "-e", "scp", "-r", "-C", *opts, *pair]
+    excl = [f"--exclude={e}" for e in RSYNC_EXCLUDES]
+    mkpath = ["--mkpath"] if is_put else []
+    cmd = ["sshpass", "-e", "rsync", "-az", "--partial", *mkpath, f"--skip-compress={SKIP_COMPRESS_EXTS}", *excl, "-e", shlex.join(["ssh", *opts]), *pair]
     return run_passthrough(cmd, env, filter_tset=tcsh)
+
+
+def build_submit_invocation(
+    target_name: str, user: str, env: dict[str, str], args: argparse.Namespace
+) -> tuple[str, list[str], str]:
+    is_power = target_name == "power"
+    cwd = working_dir(target_name, user, args.directory)
+    if args.shell_command is not None:
+        body_cmd = args.shell_command
+    else:
+        toks = list(args.cmd)
+        if toks[:1] == ["--"]:
+            toks = toks[1:]
+        body_cmd = (
+            toks[0]
+            if (len(toks) == 1 and args.cmd[:1] != ["--"] and any(c in toks[0] for c in " \t\n;&|><$`\"'()"))
+            else shlex.join(toks)
+        )
+
+    gpu_spec = str(args.gpus).strip()
+    has_gpu = gpu_spec not in ("0", "", "none")
+    acct = env.get("TAU_POWER_ACCOUNT", "gpu-tad-wolf_v2") if is_power else "gpu-research"
+    part = "gpu-tad-pool" if is_power else "killable"
+    sb = [
+        "sbatch", "--parsable",
+        f"--account={acct}", f"--partition={part}",
+        f"--job-name={args.name}",
+        f"--cpus-per-task={args.cpus}",
+        f"--mem={args.mem}",
+        f"--time={args.time}",
+        "--open-mode=append",
+        f"--output={args.output}",
+    ]
+    if is_power:
+        sb.append(f"--qos={env.get('TAU_POWER_QOS', '0.25_656c_40g')}")
+    else:
+        sb.append("--requeue")
+    if has_gpu:
+        gres = f"gpu:{gpu_spec}" if (":" in gpu_spec or not is_power) else f"gpu:A100:{gpu_spec}"
+        sb.append(f"--gres={gres}")
+    if args.constraint:
+        sb.append(f"--constraint={args.constraint}")
+    if args.dep:
+        sb.append(f"--dependency={args.dep}")
+    if args.exclude:
+        sb.append(f"--exclude={args.exclude}")
+    sb.extend(args.sbatch)
+
+    lines = ["#!/bin/bash", "set -euo pipefail"]
+    if is_power:
+        lines += [
+            f'export HOME=/scratch300/{user} PATH="$HOME/.local/bin:$PATH" PYTHONUNBUFFERED=1',
+            f'export OMP_NUM_THREADS="${{SLURM_CPUS_PER_TASK:-{args.cpus}}}"',
+            'export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"',
+            'export HF_HOME="${HF_HOME:-$HOME/cache/huggingface}"',
+            'export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" HF_DATASETS_OFFLINE="${HF_DATASETS_OFFLINE:-1}"',
+            'cd -- "${SLURM_SUBMIT_DIR:-$HOME}"',
+        ]
+        if args.py:
+            lines += [f"export PY={shlex.quote(args.py)}", 'export PATH="$(dirname "$PY"):$PATH"']
+        else:
+            lines.append('[ -x ".venv/bin/python" ] && export PY="$PWD/.venv/bin/python" PATH="$PWD/.venv/bin:$PATH"')
+        lines.append('echo "== $(date -Is) host=$(hostname) job=$SLURM_JOB_ID gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || echo none) =="')
+    else:
+        lines += [
+            f'cd -- "${{SLURM_SUBMIT_DIR:-/specific/scratches/scratch/{user}}}"',
+            'export PATH="$HOME/.local/bin:$PATH" PYTHONUNBUFFERED=1',
+            f'export OMP_NUM_THREADS="${{SLURM_CPUS_PER_TASK:-{args.cpus}}}"',
+            'export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"',
+            f'export UV_CACHE_DIR="${{UV_CACHE_DIR:-/tmp/{user}-uv-cache}}"',
+            f'export HF_HOME="${{HF_HOME:-/tmp/{user}-hf}}"',
+            "requeue_bad_node() {",
+            '  echo "[HW_PREFLIGHT_FAIL] reason=$1 node=$(hostname) restart=${SLURM_RESTART_COUNT:-0}"',
+            '  [ "${SLURM_RESTART_COUNT:-0}" -lt 5 ] && scontrol requeuehold "$SLURM_JOB_ID" && exit 0',
+            "  exit 99",
+            "}",
+            "TMP_GB=$(df -BG --output=avail /tmp | tail -1 | tr -dc '0-9')",
+            '[ "${TMP_GB:-0}" -ge 15 ] || requeue_bad_node "low-tmp-${TMP_GB:-0}G"',
+        ]
+        if has_gpu:
+            lines += [
+                "GPU=$(timeout 15 nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)",
+                '[ -n "$GPU" ] || requeue_bad_node "nvidia-smi-failed"',
+            ]
+        else:
+            lines.append('GPU="none"')
+        lines.append('echo "== $(date -Is) host=$(hostname) job=$SLURM_JOB_ID restart=${SLURM_RESTART_COUNT:-0} gpu=${GPU} =="')
+        if args.py:
+            lines += [f"export PY={shlex.quote(args.py)}", 'export PATH="$(dirname "$PY"):$PATH"']
+        else:
+            lines += [
+                'if [ -f "requirements.txt" ]; then',
+                f'  NODE_VENV="/tmp/{user}-venv-$(sha256sum requirements.txt | cut -c1-12)"',
+                "  (",
+                "    flock -x 201",
+                '    if [ ! -f "$NODE_VENV/.ready" ]; then',
+                '      rm -rf "$NODE_VENV"',
+                '      uv venv "$NODE_VENV" --python 3.12',
+                '      timeout 300 uv pip install --python "$NODE_VENV/bin/python" -r requirements.txt',
+                '      touch "$NODE_VENV/.ready"',
+                "    fi",
+                '  ) 201>"${NODE_VENV}.lock" || { rc=$?; [ "$rc" -eq 124 ] && requeue_bad_node "venv-setup-timeout"; exit "$rc"; }',
+                '  export PY="$NODE_VENV/bin/python" PATH="$NODE_VENV/bin:$PATH"',
+                "fi",
+            ]
+        if has_gpu:
+            lines += [
+                'timeout 60 "${PY:-python3}" -c \'',
+                "import importlib.util, multiprocessing as mp",
+                "mp.Lock()",
+                'if importlib.util.find_spec("torch"):',
+                "    import torch",
+                "    assert torch.cuda.is_available()",
+                '    x = torch.randn(512, 512, device="cuda")',
+                "    (x @ x).sum().item()",
+                "    torch.linalg.svd(x[:64, :64])",
+                '\' 2>/dev/null || requeue_bad_node "torch-shm-preflight"',
+            ]
+    lines.append(body_cmd)
+    return cwd, sb, "\n".join(lines) + "\n"
+
+
+def run_submit(target_name: str, user: str, env: dict[str, str], argv: list[str], default_dir: str | None = None) -> int:
+    is_power = target_name == "power"
+    sp = argparse.ArgumentParser(
+        prog=f"tau {target_name} submit",
+        description=f"Submit a Slurm batch job on TAU {target_name.upper()} without writing an .sbatch file (prints JOBID to stdout).",
+    )
+    sp.add_argument("-C", "--directory", metavar="DIR", default=default_dir, help="remote working dir (relative to cluster base)")
+    sp.add_argument("--name", default="job", help="Slurm job name (default: job)")
+    sp.add_argument("--gpus", default="1", help="GPUs to request: N, 0, or TYPE:N e.g. H100:1 (default: 1; Power defaults to A100)")
+    sp.add_argument("--constraint", default=None, help="Slurm --constraint, e.g. 'l40s|a6000|geforce_rtx_3090'")
+    sp.add_argument("--cpus", type=int, default=8, help="CPUs per task (default: 8)")
+    sp.add_argument("--mem", default=("40G" if is_power else "32G"), help=f"memory limit (default: {'40G' if is_power else '32G'})")
+    sp.add_argument("--time", default=("06:00:00" if is_power else "08:00:00"), help="walltime HH:MM:SS")
+    sp.add_argument("--dep", default=None, help="Slurm --dependency spec, e.g. afterok:12345")
+    sp.add_argument("--exclude", default=None, help="comma-separated nodes to exclude")
+    sp.add_argument("--output", default="logs/%x-%j.out", help="log path relative to cwd (default: logs/%%x-%%j.out)")
+    sp.add_argument("--py", default=None, help="explicit python executable path (skips auto-venv)")
+    sp.add_argument("--sbatch", action="append", default=[], metavar="FLAG", help="extra raw sbatch flag (repeatable)")
+    sp.add_argument("--dry-run", action="store_true", help="print sbatch command and script without submitting")
+    sp.add_argument("-c", "--shell-command", metavar="COMMAND", help="shell command string to run in the job")
+    sp.add_argument("cmd", nargs=argparse.REMAINDER, help="command to run (prefix with -- if it has flags)")
+    args = sp.parse_args(argv)
+
+    if args.shell_command is not None and args.cmd:
+        sp.error("do not combine -c with positional command")
+    if args.shell_command is None and not (args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd):
+        sp.error("a command is required (pass -c CMD or -- CMD...)")
+
+    cwd, sb_cmd, script = build_submit_invocation(target_name, user, env, args)
+    if args.dry_run:
+        print(f"# cwd: {cwd}")
+        print(f"# cmd: {shlex.join(sb_cmd)}")
+        print(script, end="")
+        return 0
+
+    if not env.get("SSHPASS"):
+        print("tau: TAU_USERNAME / TAU_PASSWORD not set", file=sys.stderr)
+        return 2
+    log_dir = str(PurePosixPath(args.output).parent)
+    mk_log = f"mkdir -p -- {shlex.quote(log_dir)} && " if log_dir and log_dir != "." else ""
+    remote_cmd = wrap_shell(target_name, user, f"{mk_log}{shlex.join(sb_cmd)}", cwd)
+    return emit_result(run_ssh_raw(target_name, user, env, remote_cmd, timeout=30, stdin_text=script))
 
 
 def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list[str]) -> int:
@@ -250,8 +412,7 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
     wp.add_argument("--no-fail-fast", action="store_true", help="keep waiting even if one job fails")
     wp.add_argument("--fail-on-cancel", action="store_true", help="treat CANCELLED as failure")
     wp.add_argument("--until-log", metavar="REGEX", help="exit 0 when job log(s) match REGEX")
-    wp.add_argument("--any", "--until-log-any", dest="any_log", action="store_true", help="exit on first --until-log match")
-    wp.add_argument("--no-auto-heal", action="store_true", help="disable auto ExcNodeList+release for [HW_PREFLIGHT_FAIL]")
+    wp.add_argument("--any", dest="any_log", action="store_true", help="exit on first --until-log match")
     wp.add_argument("selectors", nargs="*", help="job IDs (cs:<id>/power:<id> for 'all') or job-name regex")
     wargs = wp.parse_args(argv)
 
@@ -273,13 +434,14 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
     tracked: dict[str, set[str]] = {c: set() for c in clusters}
     baseline_bad: set[str] | None = None
     log_hits: dict[str, str] = {}
+    warned_wedged: set[str] = set()
     last_sig, ssh_errs, missing_polls, seen_any, t0 = None, 0, 0, False, time.monotonic()
 
     def poll_one(c: str) -> tuple[str, subprocess.CompletedProcess[str]]:
         cfg = {
             "job_ids": c_ids[c], "tracked": sorted(tracked[c]), "regex": regex_str,
             "bad_states": bad_states, "sacct_start": sacct_starts[c],
-            "until_log": wargs.until_log, "auto_heal": not wargs.no_auto_heal, "base_dir": working_dir(c, user, None),
+            "until_log": wargs.until_log, "auto_heal": True, "base_dir": working_dir(c, user, None),
         }
         return c, run_helper(c, user, env, "poll", cfg)
 
@@ -296,6 +458,8 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
                 }, timeout=20)
                 if out := strip_tset(r.stdout).strip():
                     print(out, file=sys.stderr, flush=True)
+                if err := strip_tset(r.stderr).strip():
+                    print(err, file=sys.stderr, flush=True)
 
     while True:
         with ThreadPoolExecutor(max_workers=len(clusters)) as pool:
@@ -326,6 +490,15 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
                 sacct_starts[c] = data["sacct_start"]
             for h in data.get("healed", []):
                 print(f"[tau wait] Auto-excluded {h['node']} and released job {key_of(c, h['id'])}", file=sys.stderr, flush=True)
+            for w in data.get("wedged", []):
+                wk = key_of(c, w["id"])
+                if wk not in warned_wedged:
+                    warned_wedged.add(wk)
+                    print(
+                        f"[tau wait] WARN: job {wk} on {w['node']} has 0-byte log after {w['elapsed']} — "
+                        f"possibly wedged (run 'tau {c} requeue {w['id']}')",
+                        file=sys.stderr, flush=True,
+                    )
             for jid, line in data.get("log_hits", {}).items():
                 log_hits[key_of(c, jid)] = f"{c}:{line}" if multi else line
             for row in data["active"]:
@@ -406,8 +579,8 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    if argv and argv[0] in {"vpn", "template"}:
-        return argparse.Namespace(target=argv[0], directory=None, shell_command=None, command=argv[1:], passthrough=False)
+    if argv and argv[0] == "vpn":
+        return argparse.Namespace(target="vpn", directory=None, shell_command=None, command=argv[1:], passthrough=False)
     if argv and argv[0] == "dash":
         argv = ["all", *argv]
 
@@ -415,23 +588,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         prog="tau",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         usage=(
-            "tau vpn [status|<6-DIGIT-OTP>] | tau template <power|cs> | tau dash [REGEX]\n"
+            "tau vpn [status|<6-DIGIT-OTP>] | tau dash [REGEX]\n"
             "       tau <all|cs|power> (dash [REGEX] | wait [OPTS] [SEL ...])\n"
-            "       tau <power|cs|tml|apdl|mass> (status|logs|requeue|put|get ... | [-C DIR] [-c CMD | [--] CMD ...])"
+            "       tau <cs|power> (submit|status|logs|requeue|put|get ... | [-C DIR] [-c CMD | [--] CMD ...])"
         ),
-        description="TAU HPC CLI: SSH transport, VPN, dashboards, Slurm wait/logs/requeue, templates, and rsync.",
+        description="TAU HPC CLI: SSH transport, VPN, dashboards, Slurm submit/wait/logs/requeue, and rsync.",
         epilog=(
             "Subcommands:\n"
             "  tau vpn [status|<OTP>]           Check VPN uptime/24h cutoff or connect with 6-digit OTP\n"
-            "  tau template <power|cs>          Print verified .sbatch template (with self-healing CS preflight)\n"
-            "  tau dash [REGEX]                 Local GPU + VPN + CS & Power free GPUs/quota/RAM/CPU + running ETAs\n"
+            "  tau dash [REGEX]                 Local GPU + VPN + CS & Power free GPUs/quota/RAM/CPU/storage + ETAs\n"
+            "  tau <cs|power> submit [OPTS] ... Submit Slurm job without writing an .sbatch file (prints JOBID)\n"
             "  tau <t> status [ID|REGEX ...]    Queue, pending start times, and sacct/24h issues\n"
             "  tau <t> logs [-n 40] <ID|REGEX>  Job StdOut/StdErr via scontrol+sacct (raw stdout for single job)\n"
             "  tau <t> wait [OPTS] [SEL ...]    Zero-token wait (0=done, 1=fail/missing, 124=timeout, 3=VPN, 130=SIGINT)\n"
             "  tau <t> requeue <ID> [--exclude] Safely requeuehold, update ExcNodeList while PENDING, and release\n"
-            "  tau <t> put|get SRC... DST       Multi-file rsync (auto mkdir -p on get; skips .git/.venv & .pt/.tar zip)\n"
+            "  tau <t> put|get SRC... DST       Multi-file rsync (--mkpath on put, mkdir -p on get; push/pull aliases)\n"
             "  tau <t> [--] CMD ...             Run native remote Unix/Slurm commands (sbatch, scancel, tail, find...)\n\n"
-            "Target <t> is required (power, cs, tml, apdl, mass, all). Progress/errors go to stderr; data to stdout."
+            "Target <t> is required (power, cs, all). Progress/errors go to stderr; data to stdout."
         ),
     )
     subs = p.add_subparsers(dest="target", required=True)
@@ -459,29 +632,23 @@ def main(argv: list[str] | None = None) -> int:
         vpn = SCRIPT_DIR / "vpn-connect.py"
         vargv = ["--status"] if (not args.command or args.command == ["status"]) else args.command
         return subprocess.run([sys.executable, str(vpn), *vargv], check=False).returncode
-    if args.target == "template":
-        tp = argparse.ArgumentParser(prog="tau template", description="Print verified SLURM .sbatch template.")
-        tp.add_argument("cluster", choices=("power", "cs"))
-        merged = {**load_saved_env(), **os.environ}
-        text = (SCRIPT_DIR / "templates" / f"{tp.parse_args(args.command).cluster}.sbatch").read_text(encoding="utf-8")
-        for old, key in (("galaharoni", "TAU_USERNAME"), ("gpu-tad-wolf_v2", "TAU_POWER_ACCOUNT"), ("0.25_656c_40g", "TAU_POWER_QOS")):
-            text = text.replace(old, merged.get(key, old))
-        print(text, end="")
-        return 0
 
     saved = load_saved_env()
     password = os.environ.get("TAU_PASSWORD") or saved.get("TAU_PASSWORD")
     user = os.environ.get("TAU_USERNAME") or saved.get("TAU_USERNAME") or "galaharoni"
-    if not password or not user:
-        print("tau: TAU_USERNAME / TAU_PASSWORD not set", file=sys.stderr)
-        return 2
-    env = {**saved, **os.environ, "SSHPASS": password}
+    env = {**saved, **os.environ, **({"SSHPASS": password} if password else {})}
 
     sub = args.command[0] if (args.shell_command is None and not args.passthrough and args.command) else None
     rest = args.command[1:] if sub else []
 
-    if args.target == "mass" and sub in SLURM_SUBS:
-        print(f"tau {sub}: not supported on mass (no SLURM)", file=sys.stderr)
+    if sub == "submit":
+        if args.target not in TARGETS:
+            print("tau submit: specify 'cs' or 'power'", file=sys.stderr)
+            return 2
+        return run_submit(args.target, user, env, rest, default_dir=args.directory)
+
+    if not password or not user:
+        print("tau: TAU_USERNAME / TAU_PASSWORD not set", file=sys.stderr)
         return 2
 
     if sub == "dash":
@@ -537,7 +704,7 @@ def main(argv: list[str] | None = None) -> int:
         rp.add_argument("--exclude", help="comma-separated node(s) to exclude (default: current NodeList)")
         ra = rp.parse_args(rest)
         return emit_result(run_helper(args.target, user, env, "requeue", {"job_id": ra.job_id, "exclude": ra.exclude}, timeout=45))
-    if sub in {"put", "get"}:
+    if sub in {"put", "push", "get", "pull"}:
         return run_transfer(args.target, user, env, sub, rest)
     if sub == "cancel":
         print(f"tau {args.target}: use 'tau {args.target} scancel ...' (bare 'cancel' invokes CUPS).", file=sys.stderr)

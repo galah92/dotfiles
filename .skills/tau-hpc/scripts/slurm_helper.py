@@ -192,6 +192,15 @@ def _print_nodes(cfg):
         show_pool("", _sinfo_nodes("killable,studentkillable"))
 
 
+def _elapsed_seconds(elap):
+    try:
+        days, rest = (int(elap.split("-", 1)[0]), elap.split("-", 1)[1]) if "-" in elap else (0, elap)
+        p = [int(x) for x in rest.split(":")]
+        return days * 86400 + (p[0] * 3600 + p[1] * 60 + p[2] if len(p) == 3 else p[0] * 60 + p[1] if len(p) == 2 else 0)
+    except (ValueError, IndexError):
+        return 0
+
+
 def _log_progress(path, elap):
     text = read_tail(path, 8192)
     if text is None:
@@ -205,9 +214,7 @@ def _log_progress(path, elap):
     if "eta" not in chosen.lower():
         m = re.search(r"\b(?:ep(?:och)?|step|iter|class|done|task)?\s*=?\s*(\d+)\s*/\s*(\d+)\b", chosen, re.I)
         if m:
-            days, rest = (int(elap.split("-", 1)[0]), elap.split("-", 1)[1]) if "-" in elap else (0, elap)
-            p = [int(x) for x in rest.split(":")]
-            esec = days * 86400 + (p[0] * 3600 + p[1] * 60 + p[2] if len(p) == 3 else p[0] * 60 + p[1] if len(p) == 2 else 0)
+            esec = _elapsed_seconds(elap)
             done, tot = int(m.group(1)), int(m.group(2))
             if 0 < done < tot and esec >= 30:
                 rem = esec * (tot - done) / done
@@ -245,8 +252,46 @@ def _sacct_rows(user, id_set, pat, since="now-24hours", states=None):
     return rows
 
 
+def _parse_scaled(val):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGTPkm]?)\*?", val.strip())
+    if not m:
+        return None
+    mult = {"": 1.0, "k": 1e3, "m": 1e6, "K": 1024.0, "M": 1024.0 ** 2, "G": 1024.0 ** 3, "T": 1024.0 ** 4, "P": 1024.0 ** 5}
+    return float(m.group(1)) * mult[m.group(2)]
+
+
+def _print_storage(is_power):
+    if is_power:
+        lines = out(["df", "-h", "/scratch300"]).splitlines()
+        if len(lines) >= 2 and len(cols := lines[-1].split()) >= 6:
+            size, used, avail, pct = cols[1], cols[2], cols[3], cols[4]
+            warn = "  <-- WARN: /scratch300 >=90% full!" if (pct.rstrip("%").isdigit() and int(pct.rstrip("%")) >= 90) else ""
+            print(f"  Storage: /scratch300 {used}/{size} ({pct}, {avail} free){warn}")
+        return
+    home_s = scratch_s = warn = ""
+    pat = re.compile(r"^(\S+)\s+(\d+(?:\.\d+)?[KMGTP]?\*?)\s+(\d+(?:\.\d+)?[KMGTP]?)\s+(\d+(?:\.\d+)?[KMGTP]?)\s+(?:\S+\s+)?(\d+[km]?\*?)\s+(\d+[km]?)\s+(\d+[km]?)")
+    for ln in out(["quota", "-w", "-s"]).splitlines():
+        m = pat.match(ln.strip())
+        if not m or "/.snapshot/" in m.group(1):
+            continue
+        fs, sp_u, sp_q, _, fi_u, fi_q, _ = m.groups()
+        if "home_fs" in fs and not home_s:
+            su, sq, fu, fq = _parse_scaled(sp_u), _parse_scaled(sp_q), _parse_scaled(fi_u), _parse_scaled(fi_q)
+            sp_pct = int(round(100 * su / sq)) if (su is not None and sq) else 0
+            fi_pct = int(round(100 * fu / fq)) if (fu is not None and fq) else 0
+            home_s = f"$HOME {sp_u.rstrip('*')}/{sp_q} ({sp_pct}%, {fi_u.rstrip('*')}/{fi_q} files)"
+            if max(sp_pct, fi_pct) >= 80:
+                warn = "  <-- WARN: CS $HOME >=80% full!"
+        elif "scratches" in fs and not scratch_s:
+            scratch_s = f"scratch {sp_u.rstrip('*')}/{sp_q}"
+    parts = [p for p in (home_s, scratch_s) if p]
+    if parts:
+        print(f"  Storage: {' | '.join(parts)}{warn}")
+
+
 def cmd_dash(cfg):
     _print_nodes(cfg)
+    _print_storage(bool(cfg.get("is_power")))
     pat = re.compile(cfg["pattern"]) if cfg.get("pattern") else None
     user = os.environ.get("USER") or cfg.get("user", "galaharoni")
     q, st_map = _query_jobs(user, set(), pat)
@@ -333,7 +378,15 @@ def cmd_logs(cfg):
     show_headers = verbose or len(resolved) > 1
     for label, path in resolved:
         if not path or not os.path.isfile(path):
-            print(f"tau logs: {label} ({path or 'not found'}): file not found", file=sys.stderr)
+            hint = ""
+            if m_id := re.match(r"job (\d+(?:_\d+)?)\b", label):
+                srows = _sacct_rows(user, {m_id.group(1)}, None)
+                if srows:
+                    st, ec, node, elap = srows[-1][2], srows[-1][3], srows[-1][4], srows[-1][5]
+                    if ec == "0:53" or st.startswith("NODE_FAIL") or (st.startswith("FAILED") and _elapsed_seconds(elap) <= 5):
+                        ex = f"; resubmit with --exclude={node}" if node and node not in ("None", "(null)") else ""
+                        hint = f" — {st} ({ec}) on {node} in {elap} (likely broken node prolog/HW kill{ex})"
+            print(f"tau logs: {label} ({path or 'not found'}): file not found{hint}", file=sys.stderr)
             rc = 1
             continue
         sz = os.path.getsize(path)
@@ -363,7 +416,7 @@ def cmd_poll(cfg):
     base_dir = os.path.expandvars(cfg.get("base_dir") or "")
     sacct_start = cfg.get("sacct_start") or (datetime.datetime.now() - datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%S")
 
-    active, active_ids, healed = [], set(), []
+    active, active_ids, healed, wedged = [], set(), [], []
     for ln in out(["squeue", "-u", user, "-h", "-o", "%i|%j|%t|%M|%l|%N|%r"]).splitlines():
         cols = ln.split("|")
         if len(cols) >= 7 and matches(cols[0], cols[1], id_set, pat):
@@ -378,6 +431,10 @@ def cmd_poll(cfg):
                         ok, msg = exclude_and_release(cols[0], bad_nodes, wait_pending=False)
                         if ok:
                             healed.append({"id": cols[0], "node": bad_nodes[-1], "msg": msg})
+            elif cols[2] == "R" and _elapsed_seconds(cols[3]) >= 360:
+                log_p = scontrol_fields(cols[0]).get("StdOut", "")
+                if log_p and log_p not in ("(null)", "/dev/null") and (not os.path.isfile(log_p) or os.path.getsize(log_p) == 0):
+                    wedged.append({"id": cols[0], "node": cols[5], "elapsed": cols[3]})
 
     done, bad, cancelled = [], [], []
     for cols in _sacct_rows(user, id_set, pat, since=sacct_start):
@@ -409,7 +466,7 @@ def cmd_poll(cfg):
 
     print(json.dumps({
         "sacct_start": sacct_start, "active": active, "done": done,
-        "bad": bad, "cancelled": cancelled, "log_hits": log_hits, "healed": healed,
+        "bad": bad, "cancelled": cancelled, "log_hits": log_hits, "healed": healed, "wedged": wedged,
     }))
 
 
