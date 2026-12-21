@@ -1,0 +1,905 @@
+#!/usr/bin/env python3
+"""NVIDIA Israel-1 CLI: Teleport auth, H100 dashboards, Slurm status/logs/wait, rsync, and remote passthrough."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROXY = "ext-nv-prd-dgxc.teleport.sh"
+AUTH_CONNECTOR = "external"
+LOGIN_NODE = "tlv01-ib-4-login"
+LOGIN_FQDN = f"{LOGIN_NODE}.{PROXY}"
+REMOTE_USER = os.environ.get("ISRAEL1_USER", "galaharoni")
+TAU_EMAIL = f"{REMOTE_USER}@tau.ac.il"
+DEFAULT_BASE = os.environ.get("ISRAEL1_BASE", f"/mnt/lustre/TAU/{REMOTE_USER}")
+DEFAULT_PORT = int(os.environ.get("ISRAEL1_CALLBACK_PORT", "43210"))
+STATE_FILE = Path(f"/tmp/israel1-auth-{os.getuid()}.json")
+
+BAD_STATES = ("FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY")
+RSYNC_EXCLUDES = (".venv", "__pycache__", ".git", ".pytest_cache", ".ruff_cache", ".mypy_cache")
+SKIP_COMPRESS_EXTS = (
+    "pt/pth/ckpt/safetensors/bin/npz/npy/sqsh/tar/gz/tgz/bz2/xz/zst/zip/png/jpg/jpeg/mp4/webm/parquet"
+)
+SUBCOMMANDS = {"auth", "dash", "status", "logs", "wait", "submit", "put", "push", "get", "pull"}
+
+
+def find_tsh() -> str:
+    for candidate in (
+        os.environ.get("TSH_BIN"),
+        shutil.which("tsh"),
+        str(Path.home() / ".local" / "bin" / "tsh"),
+    ):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    raise SystemExit("ERROR: tsh not found. Expected ~/.local/bin/tsh or tsh on PATH.")
+
+
+def parse_iso_utc(value: str) -> datetime:
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    return datetime.fromisoformat(value).astimezone(timezone.utc)
+
+
+def fmt_duration(seconds: float) -> str:
+    neg = seconds < 0
+    total = int(abs(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    parts = []
+    if h:
+        parts.append(f"{h}h")
+    if m or h:
+        parts.append(f"{m}m")
+    if not h and not m:
+        parts.append(f"{s}s")
+    text = "".join(parts)
+    return f"-{text}" if neg else text
+
+
+def get_auth_status() -> dict[str, object]:
+    tsh = find_tsh()
+    proc = subprocess.run([tsh, "status", "-f", "json"], capture_output=True, text=True, check=False)
+    data = None
+    if proc.stdout.strip():
+        try:
+            data = json.loads(proc.stdout.strip())
+        except json.JSONDecodeError:
+            data = None
+    active = (data or {}).get("active") if isinstance(data, dict) else None
+    if not active:
+        return {"valid": False, "reason": "not logged in", "remaining_sec": -1.0}
+
+    valid_until_str = active.get("valid_until", "")
+    remaining = -1.0
+    if valid_until_str:
+        try:
+            remaining = (parse_iso_utc(valid_until_str) - datetime.now(timezone.utc)).total_seconds()
+        except ValueError:
+            remaining = -1.0
+
+    cluster = active.get("cluster", "")
+    user = active.get("username", "")
+    roles = active.get("roles") or []
+    valid = proc.returncode == 0 and remaining > 0 and cluster == PROXY
+    reason = ""
+    if not valid:
+        if cluster and cluster != PROXY:
+            reason = f"active cluster is {cluster}, expected {PROXY}"
+        elif remaining <= 0:
+            reason = f"expired {fmt_duration(abs(remaining))} ago"
+        else:
+            reason = proc.stderr.strip() or "unauthenticated"
+
+    return {
+        "valid": valid,
+        "username": user,
+        "cluster": cluster,
+        "roles": roles,
+        "valid_until": valid_until_str,
+        "remaining_sec": remaining,
+        "reason": reason,
+    }
+
+
+def format_auth_line(status: dict[str, object], warn_below_sec: int = 2700) -> str:
+    if status["valid"]:
+        rem_sec = float(status["remaining_sec"])
+        rem = fmt_duration(rem_sec)
+        warn = "  <-- WARN: <45m left!" if rem_sec < warn_below_sec else ""
+        return f"Teleport: OK ({status['username']}@{status['cluster']}, valid {rem}, until {status['valid_until']}){warn}"
+    user = status.get("username") or REMOTE_USER
+    return f"Teleport: EXPIRED ({user}, {status.get('reason', 'not logged in')}) — run 'israel1 auth start'"
+
+
+def require_auth() -> dict[str, object]:
+    status = get_auth_status()
+    if not status["valid"]:
+        print(format_auth_line(status), file=sys.stderr)
+        raise SystemExit(3)
+    return status
+
+
+def pick_port(preferred: int) -> int:
+    for port in (preferred, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return s.getsockname()[1]
+            except OSError:
+                continue
+    raise SystemExit("ERROR: could not bind a local callback port")
+
+
+def kill_stale_auth() -> None:
+    if not STATE_FILE.is_file():
+        return
+    try:
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        pid = int(state.get("pid", 0))
+        if pid > 0:
+            os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    try:
+        STATE_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def http_get_no_redirect(url: str, timeout: float = 10.0) -> tuple[int, dict[str, str], str]:
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, headers, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        headers = {k.lower(): v for k, v in e.headers.items()}
+        return e.code, headers, e.read().decode("utf-8", errors="replace")
+
+
+def spawn_tsh_login(port: int, detached: bool) -> tuple[subprocess.Popen | None, dict[str, object]]:
+    tsh = find_tsh()
+    kill_stale_auth()
+    chosen_port = pick_port(port)
+    log_path = Path(f"/tmp/israel1-auth-{os.getuid()}.log")
+    log_path.write_text("", encoding="utf-8")
+    os.chmod(log_path, 0o600)
+
+    cmd = [
+        tsh, "login",
+        f"--proxy={PROXY}",
+        f"--auth={AUTH_CONNECTOR}",
+        "--browser=none",
+        f"--bind-addr=127.0.0.1:{chosen_port}",
+    ]
+    with open(log_path, "wb") as log_fp:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=log_fp, stderr=subprocess.STDOUT, start_new_session=detached,
+        )
+
+    local_url = None
+    deadline = time.monotonic() + 20.0
+    url_re = re.compile(r"http://127\.0\.0\.1:\d+/\S+")
+    while time.monotonic() < deadline:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        m = url_re.search(text)
+        if m:
+            local_url = m.group(0).strip()
+            break
+        if proc.poll() is not None:
+            raise SystemExit(f"ERROR: tsh login exited early ({proc.returncode}):\n{text.strip()}")
+        time.sleep(0.15)
+
+    if not local_url:
+        proc.terminate()
+        raise SystemExit(f"ERROR: timed out waiting for tsh login URL:\n{log_path.read_text('utf-8', 'replace').strip()}")
+
+    code, headers, body = http_get_no_redirect(local_url, timeout=10.0)
+    sso_url = headers.get("location", "")
+    if code not in (301, 302, 303, 307, 308) or not sso_url:
+        proc.terminate()
+        raise SystemExit(f"ERROR: unexpected response from local tsh redirector ({code}): {body[:300]}")
+
+    state = {
+        "pid": proc.pid, "port": chosen_port, "local_url": local_url, "sso_url": sso_url,
+        "log_path": str(log_path), "started_at": datetime.now(timezone.utc).isoformat(),
+    }
+    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.chmod(STATE_FILE, 0o600)
+    return (None if detached else proc), state
+
+
+def ctrl_dir_path() -> Path:
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    return (Path(xdg) / "israel1-ssh") if (xdg and Path(xdg).is_dir()) else Path(f"/tmp/israel1-ssh-{os.getuid()}")
+
+
+def clear_ssh_mux() -> None:
+    ctrl = ctrl_dir_path()
+    if not ctrl.is_dir():
+        return
+    for p in ctrl.iterdir():
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def complete_callback(callback_url: str, proc: subprocess.Popen | None = None) -> int:
+    callback_url = callback_url.strip().strip("'\"")
+    parsed = urllib.parse.urlparse(callback_url)
+    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost"):
+        print("ERROR: callback URL must start with http://127.0.0.1:<port>/callback?...", file=sys.stderr)
+        return 1
+
+    qs = urllib.parse.parse_qs(parsed.query)
+    if "err" in qs:
+        err_msg = qs["err"][0]
+        print(f"ERROR from Teleport SSO callback:\n{err_msg}", file=sys.stderr)
+        if "preferred_username" in err_msg:
+            print(
+                f"\nHINT: Sign in with {TAU_EMAIL} (without 'mail.'), not @mail.tau.ac.il or a personal NVIDIA account.",
+                file=sys.stderr,
+            )
+        kill_stale_auth()
+        return 1
+
+    try:
+        code, _, body = http_get_no_redirect(callback_url, timeout=10.0)
+    except urllib.error.URLError as e:
+        print(
+            f"ERROR: could not reach local tsh callback ({e}). "
+            "The 3-minute login session likely expired — run 'israel1 auth start' again.",
+            file=sys.stderr,
+        )
+        kill_stale_auth()
+        return 1
+
+    if code not in (200, 301, 302, 303):
+        print(f"ERROR: callback returned HTTP {code}: {body[:300]}", file=sys.stderr)
+        return 1
+
+    pid = proc.pid if proc else 0
+    if not pid and STATE_FILE.is_file():
+        try:
+            pid = int(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("pid", 0))
+        except (OSError, ValueError, json.JSONDecodeError):
+            pid = 0
+
+    deadline = time.monotonic() + 12.0
+    while time.monotonic() < deadline:
+        if proc is not None:
+            if proc.poll() is not None:
+                break
+        else:
+            if get_auth_status()["valid"]:
+                break
+            if pid > 0:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    break
+        time.sleep(0.25)
+
+    STATE_FILE.unlink(missing_ok=True)
+    clear_ssh_mux()
+    status = get_auth_status()
+    print(format_auth_line(status, warn_below_sec=0))
+    return 0 if status["valid"] else 1
+
+
+def run_auth(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="israel1 auth", description="Manage Teleport SSO authentication (~4h TTL).")
+    ap.add_argument("action", nargs="?", choices=("status", "start", "complete", "login", "logout"), default="login")
+    ap.add_argument("callback_url", nargs="?", help="Callback URL for 'auth complete'")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Localhost callback port (default: {DEFAULT_PORT})")
+    ap.add_argument("--force", action="store_true", help="Force re-login even if cert is still valid")
+    args = ap.parse_args(argv)
+
+    if args.action == "status":
+        status = get_auth_status()
+        print(format_auth_line(status))
+        return 0 if status["valid"] else 1
+
+    if args.action == "logout":
+        kill_stale_auth()
+        clear_ssh_mux()
+        return subprocess.run([find_tsh(), "logout"], check=False).returncode
+
+    if args.action == "complete":
+        if not args.callback_url:
+            print("Usage: israel1 auth complete '<http://127.0.0.1:.../callback?...>'", file=sys.stderr)
+            return 2
+        return complete_callback(args.callback_url)
+
+    if not args.force:
+        status = get_auth_status()
+        if status["valid"] and float(status["remaining_sec"]) > 600:
+            print(format_auth_line(status))
+            return 0
+
+    detached = args.action == "start"
+    proc, state = spawn_tsh_login(args.port, detached=detached)
+    port = state["port"]
+    print(f"SSO URL (sign in as {TAU_EMAIL}, valid ~3 min):")
+    print(state["sso_url"])
+    print()
+    if detached:
+        print(f"Auto-completes if localhost:{port} is forwarded to this VM.")
+        print("Otherwise paste the final http://127.0.0.1:... callback URL into:")
+        print("  israel1 auth complete '<URL>'")
+        return 0
+
+    assert proc is not None
+    print(f"Waiting for callback on 127.0.0.1:{port} (paste callback URL + Enter, or auto-completes if forwarded):", file=sys.stderr)
+    try:
+        while True:
+            if proc.poll() is not None:
+                STATE_FILE.unlink(missing_ok=True)
+                status = get_auth_status()
+                print(format_auth_line(status, warn_below_sec=0))
+                if not status["valid"]:
+                    txt = Path(str(state["log_path"])).read_text("utf-8", "replace").strip()
+                    if txt:
+                        print(txt, file=sys.stderr)
+                return 0 if status["valid"] else 1
+            rlist, _, _ = select.select([sys.stdin], [], [], 0.3)
+            if rlist:
+                line = sys.stdin.readline()
+                if line and line.strip():
+                    return complete_callback(line.strip(), proc=proc)
+    except KeyboardInterrupt:
+        proc.terminate()
+        STATE_FILE.unlink(missing_ok=True)
+        print("\nCanceled.", file=sys.stderr)
+        return 130
+
+
+def ssh_opts(use_mux: bool = True, connect_timeout: int = 15) -> tuple[str, ...]:
+    tsh = find_tsh()
+    tsh_dir = Path.home() / ".tsh"
+    proxy_cmd = f'"{tsh}" proxy ssh --cluster={PROXY} --proxy={PROXY}:443 %r@%h:%p'
+    opts = [
+        "-o", f"UserKnownHostsFile={tsh_dir / 'known_hosts'}",
+        "-o", f"IdentityFile={tsh_dir / 'keys' / PROXY / REMOTE_USER}",
+        "-o", f"CertificateFile={tsh_dir / 'keys' / PROXY / f'{REMOTE_USER}-ssh' / f'{PROXY}-cert.pub'}",
+        "-o", "Port=3022",
+        "-o", f"ProxyCommand={proxy_cmd}",
+        "-o", "LogLevel=ERROR",
+        "-o", f"ConnectTimeout={connect_timeout}",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=2",
+    ]
+    if use_mux:
+        ctrl = ctrl_dir_path()
+        ctrl.mkdir(mode=0o700, parents=True, exist_ok=True)
+        opts += ["-o", "ControlMaster=auto", "-o", f"ControlPath={ctrl}/%C", "-o", "ControlPersist=5m"]
+    else:
+        opts += ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
+    return tuple(opts)
+
+
+def working_dir(requested: str | None) -> str:
+    if requested is None:
+        return DEFAULT_BASE
+    if requested.startswith("~"):
+        return requested
+    p = PurePosixPath(requested)
+    return str(p) if p.is_absolute() else str(PurePosixPath(DEFAULT_BASE, p))
+
+
+def wrap_shell(cmd: str, cd_dir: str | None = None) -> str:
+    parts = ["module load slurm 2>/dev/null || true"]
+    if cd_dir is not None:
+        if cd_dir in ("$HOME", "~"):
+            parts.append('cd -- "$HOME"')
+        else:
+            parts.append(f"mkdir -p -- {shlex.quote(cd_dir)} && cd -- {shlex.quote(cd_dir)}")
+    parts.append(cmd)
+    return f"/bin/bash -lc {shlex.quote('; '.join(parts))}"
+
+
+def run_ssh_raw(remote_cmd: str, timeout: int = 30, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    for use_mux in (True, False):
+        cmd = ["ssh", *ssh_opts(use_mux), f"{REMOTE_USER}@{LOGIN_FQDN}", remote_cmd]
+        try:
+            res = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, check=False, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if not use_mux:
+                return subprocess.CompletedProcess(cmd, 124, "", f"SSH timeout after {timeout}s ({LOGIN_NODE})")
+            continue
+        if use_mux and res.returncode == 255 and any(k in res.stderr for k in ("mux_client", "Control socket", "Broken pipe")):
+            continue
+        return res
+    raise AssertionError("unreachable")
+
+
+def run_helper(mode: str, cfg: dict[str, object], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    helper_src = (SCRIPT_DIR / "slurm_helper.py").read_text(encoding="utf-8")
+    payload = {"user": REMOTE_USER, "base_dir": DEFAULT_BASE, **cfg}
+    b64_cfg = base64.b64encode(json.dumps(payload).encode()).decode("ascii")
+    remote_cmd = wrap_shell(f"exec /usr/bin/python3 - {mode} {b64_cfg}")
+    return run_ssh_raw(remote_cmd, timeout=timeout, stdin_text=helper_src)
+
+
+def emit_result(res: subprocess.CompletedProcess[str]) -> int:
+    if res.stdout.rstrip():
+        print(res.stdout.rstrip())
+    if res.stderr.strip():
+        print(res.stderr.strip(), file=sys.stderr)
+    return res.returncode
+
+
+def parse_selectors(selectors: list[str]) -> tuple[list[str], str | None]:
+    job_ids: list[str] = []
+    pats: list[str] = []
+    for sel in selectors:
+        parts = [p.strip() for p in sel.split(",") if p.strip()]
+        if parts and all(re.fullmatch(r"\d+(_\d+)?", p) for p in parts):
+            job_ids.extend(parts)
+        else:
+            pats.append(sel)
+    regex_str = "|".join(f"(?:{p})" for p in pats) if pats else None
+    if regex_str:
+        re.compile(regex_str)
+    return job_ids, regex_str
+
+
+def run_transfer(mode: str, argv: list[str]) -> int:
+    is_put = mode in ("put", "push")
+    verb = "put" if is_put else "get"
+    if not argv or argv[0] in ("-h", "--help"):
+        kind = "LOCAL_SRC [LOCAL_SRC2 ...] REMOTE_DST" if is_put else "REMOTE_SRC [REMOTE_SRC2 ...] LOCAL_DST"
+        print(
+            f"usage: israel1 {verb} {kind}\n\n"
+            f"Multi-file rsync -az --partial (relative remote resolves under {DEFAULT_BASE}; "
+            "auto mkdir -p on get; skips .git/.venv/caches & binary/checkpoint/.sqsh compression)."
+        )
+        return 0 if argv else 2
+    if len(argv) < 2:
+        print(f"israel1 {verb}: expected SRC [SRC2 ...] DST", file=sys.stderr)
+        return 2
+
+    require_auth()
+    opts = ssh_opts(use_mux=True)
+    sources, dst = list(argv[:-1]), argv[-1]
+    use_rsync = bool(shutil.which("rsync"))
+
+    if is_put:
+        rdst = working_dir(dst)
+        # Prevent 'israel1 put local/src remote/src' from creating nested 'remote/src/src/'
+        if (
+            len(sources) == 1
+            and not sources[0].endswith("/")
+            and not dst.endswith("/")
+            and Path(sources[0]).is_dir()
+            and PurePosixPath(sources[0]).name == PurePosixPath(rdst).name
+        ):
+            sources[0] += "/"
+            rdst += "/"
+        elif (dst.endswith("/") or len(sources) > 1) and not rdst.endswith("/"):
+            rdst += "/"
+        pair = [*sources, f"{REMOTE_USER}@{LOGIN_FQDN}:{rdst}"]
+    else:
+        dp = Path(dst)
+        (dp if (len(sources) > 1 or dst.endswith("/") or dp.is_dir()) else dp.parent).mkdir(parents=True, exist_ok=True)
+        rspec = []
+        for i, src in enumerate(sources):
+            rp = working_dir(src)
+            if src.endswith("/") and not rp.endswith("/"):
+                rp += "/"
+            rspec.append(f":{rp}" if (use_rsync and i > 0) else f"{REMOTE_USER}@{LOGIN_FQDN}:{rp}")
+        pair = [*rspec, dst]
+
+    if use_rsync:
+        excl = [f"--exclude={e}" for e in RSYNC_EXCLUDES]
+        mkpath = ["--mkpath"] if is_put else []
+        cmd = [
+            "rsync", "-az", "--partial", *mkpath, f"--skip-compress={SKIP_COMPRESS_EXTS}",
+            *excl, "-e", shlex.join(["ssh", *opts]), *pair,
+        ]
+    else:
+        cmd = ["scp", "-r", "-C", *opts, *pair]
+    return subprocess.run(cmd, check=False).returncode
+
+
+def run_wait(argv: list[str]) -> int:
+    wp = argparse.ArgumentParser(prog="israel1 wait", description="Zero-token blocking wait for Israel-1 Slurm jobs.")
+    wp.add_argument("--interval", type=int, default=60, help="poll interval seconds (default: 60)")
+    wp.add_argument("--timeout", type=int, default=14400, help="max wait seconds before exit 124 (default: 14400)")
+    wp.add_argument("--no-fail-fast", action="store_true", help="keep waiting even if one job fails")
+    wp.add_argument("--fail-on-cancel", action="store_true", help="treat CANCELLED as failure")
+    wp.add_argument("--until-log", metavar="REGEX", help="exit 0 when job log(s) match REGEX")
+    wp.add_argument("--any", "--until-log-any", dest="any_log", action="store_true", help="exit on first --until-log match")
+    wp.add_argument("selectors", nargs="*", help="job IDs or job-name regex")
+    wargs = wp.parse_args(argv)
+
+    try:
+        job_ids, regex_str = parse_selectors(wargs.selectors)
+    except (ValueError, re.error) as exc:
+        print(f"israel1 wait: {exc}", file=sys.stderr)
+        return 2
+    if wargs.until_log:
+        re.compile(wargs.until_log)
+
+    bad_states = list(BAD_STATES + (("CANCELLED",) if wargs.fail_on_cancel else ()))
+    explicit = set(job_ids)
+    fmt_rows = lambda rows, lim=20: "\n".join(" | ".join(r) for r in rows[:lim])
+
+    sacct_start: str | None = None
+    tracked: set[str] = set()
+    baseline_bad: set[str] | None = None
+    log_hits: dict[str, str] = {}
+    warned_wedged: set[str] = set()
+    last_sig, ssh_errs, missing_polls, seen_any, t0 = None, 0, 0, False, time.monotonic()
+
+    def dump_fail_tails(rows: list[list[str]]) -> None:
+        jids = [r[0] for r in rows[:3]]
+        if jids:
+            print("=== FAILURE LOG TAILS (last 15 lines) ===", file=sys.stderr, flush=True)
+            r = run_helper("logs", {"targets": jids, "lines": 15, "head": False, "err": False, "verbose": True}, timeout=20)
+            if r.stdout.strip():
+                print(r.stdout.strip(), file=sys.stderr, flush=True)
+            if r.stderr.strip():
+                print(r.stderr.strip(), file=sys.stderr, flush=True)
+
+    while True:
+        auth = get_auth_status()
+        if not auth["valid"]:
+            print(
+                f"[israel1 wait] {format_auth_line(auth)}\n"
+                "  Slurm jobs keep running on Israel-1 — run 'israel1 auth start' to reconnect and resume.",
+                file=sys.stderr, flush=True,
+            )
+            return 3
+
+        res = run_helper("poll", {
+            "job_ids": job_ids, "tracked": sorted(tracked), "regex": regex_str,
+            "bad_states": bad_states, "sacct_start": sacct_start, "until_log": wargs.until_log,
+        })
+        try:
+            if res.returncode != 0:
+                raise ValueError((res.stderr or res.stdout).strip().splitlines()[-1] if (res.stderr or res.stdout).strip() else "SSH error")
+            data = json.loads(res.stdout.strip())
+        except Exception as exc:
+            ssh_errs += 1
+            print(f"[israel1 wait] SSH error ({ssh_errs}/3): {exc}", file=sys.stderr, flush=True)
+            if ssh_errs >= 3:
+                print("[israel1 wait] Aborting: SSH unreachable (check 'israel1 auth status').", file=sys.stderr)
+                return 3
+            time.sleep(min(15, max(5, wargs.interval)))
+            continue
+        ssh_errs = 0
+
+        if not sacct_start and data.get("sacct_start"):
+            sacct_start = data["sacct_start"]
+        for w in data.get("wedged", []):
+            if w["id"] not in warned_wedged:
+                warned_wedged.add(w["id"])
+                print(
+                    f"[israel1 wait] WARN: job {w['id']} on {w['node']} has 0-byte log after {w['elapsed']} — "
+                    f"possibly wedged (run 'israel1 scancel {w['id']}' and resubmit with --sbatch=--exclude={w['node']})",
+                    file=sys.stderr, flush=True,
+                )
+        for jid, line in data.get("log_hits", {}).items():
+            log_hits[jid] = line
+
+        active, done, bad, cancelled, done_keys, raw_bad = [], [], [], [], set(), set()
+        for row in data["active"]:
+            tracked.add(row[0])
+            seen_any = True
+            active.append(row)
+        for row in data["done"]:
+            done_keys.add(row[0])
+            done.append(row)
+        for row in data["bad"]:
+            raw_bad.add(row[0])
+            if baseline_bad is None or row[0] not in baseline_bad:
+                bad.append(row)
+        for row in data["cancelled"]:
+            cancelled.append(row)
+
+        if baseline_bad is None:
+            baseline_bad = set() if explicit else raw_bad
+            if not explicit:
+                bad = []
+
+        if explicit and not (active or done or bad or cancelled or seen_any):
+            missing_polls += 1
+            if missing_polls < 3:
+                time.sleep(min(3, wargs.interval))
+                continue
+            print(f"[israel1 wait] Job(s) not found in squeue or sacct: {', '.join(sorted(explicit))}", file=sys.stderr)
+            return 1
+
+        sig = f"{len(active)}:{sorted((r[0], r[2]) for r in active)}|{len(done)}|{len(bad)}|{len(cancelled)}|{len(log_hits)}"
+        if sig != last_sig:
+            st_cnt: dict[str, int] = {}
+            for r in active:
+                st_cnt[r[2]] = st_cnt.get(r[2], 0) + 1
+            st_s = ",".join(f"{k}={v}" for k, v in sorted(st_cnt.items())) or "none"
+            extra = (f" cancelled={len(cancelled)}" if cancelled else "") + (
+                f" log={len(log_hits)}/{len(explicit)}" if (wargs.until_log and len(explicit) > 1) else ""
+            )
+            now = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+            rem_s = fmt_duration(float(auth["remaining_sec"]))
+            print(
+                f"[israel1 wait {now} cert={rem_s}] active={len(active)} ({st_s}) completed={len(done)} bad={len(bad)}{extra}",
+                file=sys.stderr, flush=True,
+            )
+            last_sig = sig
+
+        if log_hits:
+            need_all = len(explicit) > 1 and not wargs.any_log and not regex_str
+            if (not need_all) or all(k in log_hits or k in done_keys for k in explicit):
+                print(f"=== LOG MILESTONE MATCHED ({wargs.until_log}) ===", file=sys.stderr, flush=True)
+                print("\n".join(list(log_hits.values())[:20]), flush=True)
+                return 0
+
+        if bad and (not wargs.no_fail_fast or not active):
+            print(f"=== {'FAILURES DETECTED' if active else 'COMPLETED WITH FAILURES'} ===", file=sys.stderr, flush=True)
+            print(fmt_rows(bad[-20:]), file=sys.stderr, flush=True)
+            dump_fail_tails(bad[-20:])
+            if active:
+                print(f"=== STILL ACTIVE ({len(active)}) ===\n{fmt_rows(active)}", file=sys.stderr, flush=True)
+            return 1
+
+        if not active:
+            if not (seen_any or done or cancelled):
+                print("[israel1 wait] No matching active or recent jobs found.", file=sys.stderr, flush=True)
+                return 0
+            can_note = f", {len(cancelled)} cancelled" if cancelled else ""
+            print(f"=== ALL DONE ({len(done)} completed{can_note}) ===", file=sys.stderr, flush=True)
+            if done:
+                print(fmt_rows(done[-20:]), flush=True)
+            if cancelled:
+                print(f"=== CANCELLED ({len(cancelled)}) ===\n{fmt_rows(cancelled[-10:], 10)}", file=sys.stderr, flush=True)
+            return 0
+
+        elapsed = time.monotonic() - t0
+        if elapsed >= wargs.timeout:
+            print(f"[israel1 wait] Timeout after {int(elapsed)}s; {len(active)} jobs still active:\n{fmt_rows(active, 25)}", file=sys.stderr, flush=True)
+            return 124
+        time.sleep(min(wargs.interval, max(1, int(wargs.timeout - elapsed))))
+
+
+def build_submit_invocation(args: argparse.Namespace) -> tuple[str, list[str], str]:
+    cwd = working_dir(args.directory)
+    if args.shell_command is not None:
+        body_cmd = args.shell_command
+    else:
+        toks = list(args.cmd)
+        if toks[:1] == ["--"]:
+            toks = toks[1:]
+        body_cmd = (
+            toks[0]
+            if (len(toks) == 1 and args.cmd[:1] != ["--"] and any(c in toks[0] for c in " \t\n;&|><$`\"'()"))
+            else shlex.join(toks)
+        )
+
+    sb = [
+        "sbatch",
+        "--parsable",
+        "--partition=defq",
+        f"--job-name={args.name}",
+        f"--nodes={args.nodes}",
+        f"--time={args.time}",
+        "--open-mode=append",
+        f"--output={args.output}",
+    ]
+    if args.gpus > 0:
+        sb.append(f"--gres=gpu:{args.gpus}")
+    if args.cpus is not None:
+        sb.append(f"--cpus-per-task={args.cpus}")
+    if args.mem is not None:
+        sb.append(f"--mem={args.mem}")
+    if args.dep:
+        sb.append(f"--dependency={args.dep}")
+    for extra in args.sbatch:
+        sb.append(extra)
+
+    script = (
+        "#!/bin/bash\n"
+        "set -euo pipefail\n"
+        f"[ -f {shlex.quote(DEFAULT_BASE + '/.env')} ] && source {shlex.quote(DEFAULT_BASE + '/.env')}\n"
+        "export PYTHONUNBUFFERED=1\n"
+        'export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"\n'
+        'cd -- "${SLURM_SUBMIT_DIR:-$PWD}"\n'
+        f"{body_cmd}\n"
+    )
+    return cwd, sb, script
+
+
+def run_submit(argv: list[str]) -> int:
+    sp = argparse.ArgumentParser(
+        prog="israel1 submit",
+        description="Submit a Slurm batch job on Israel-1 without writing an .sbatch file (prints JOBID to stdout).",
+    )
+    sp.add_argument("-C", "--directory", metavar="DIR", help=f"remote working dir (relative to {DEFAULT_BASE})")
+    sp.add_argument("--name", default="job", help="Slurm job name (default: job)")
+    sp.add_argument("--gpus", type=int, default=1, help="GPUs per node (default: 1; 0 for CPU-only)")
+    sp.add_argument("--nodes", type=int, default=1, help="number of nodes (default: 1)")
+    sp.add_argument("--cpus", type=int, default=None, help="CPUs per task (default: Slurm 24/GPU)")
+    sp.add_argument("--mem", default=None, help="memory limit, e.g. 64G (default: Slurm ~195G/GPU)")
+    sp.add_argument("--time", default="04:00:00", help="walltime HH:MM:SS (default: 04:00:00)")
+    sp.add_argument("--dep", default=None, help="Slurm --dependency spec, e.g. afterok:5257")
+    sp.add_argument("--output", default="logs/%x-%j.out", help="log path relative to cwd (default: logs/%%x-%%j.out)")
+    sp.add_argument("--sbatch", action="append", default=[], metavar="FLAG", help="extra raw sbatch flag (repeatable)")
+    sp.add_argument("--dry-run", action="store_true", help="print sbatch command and script without submitting")
+    sp.add_argument("-c", "--shell-command", metavar="COMMAND", help="shell command string to run in the job")
+    sp.add_argument("cmd", nargs=argparse.REMAINDER, help="command to run (prefix with -- if it has flags)")
+    args = sp.parse_args(argv)
+
+    if args.shell_command is not None and args.cmd:
+        sp.error("do not combine -c with positional command")
+    if args.shell_command is None and not (args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd):
+        sp.error("a command is required (pass -c CMD or -- CMD...)")
+
+    cwd, sb_cmd, script = build_submit_invocation(args)
+    if args.dry_run:
+        print(f"# cwd: {cwd}")
+        print(f"# cmd: {shlex.join(sb_cmd)}")
+        print(script, end="")
+        return 0
+
+    require_auth()
+    log_dir = str(PurePosixPath(args.output).parent)
+    mk_log = f"mkdir -p -- {shlex.quote(log_dir)} && " if log_dir and log_dir != "." else ""
+    remote_cmd = wrap_shell(f"{mk_log}{shlex.join(sb_cmd)}", cwd)
+    return emit_result(run_ssh_raw(remote_cmd, timeout=30, stdin_text=script))
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    # Support leading `-C DIR` / `--directory DIR` before any subcommand (e.g., `israel1 -C proj submit ...`).
+    leading_dir: str | None = None
+    rest_argv = list(argv)
+    if len(rest_argv) >= 2 and rest_argv[0] in ("-C", "--directory"):
+        leading_dir = rest_argv[1]
+        rest_argv = rest_argv[2:]
+    elif rest_argv and (rest_argv[0].startswith("--directory=") or (rest_argv[0].startswith("-C") and len(rest_argv[0]) > 2)):
+        leading_dir = rest_argv[0].split("=", 1)[1] if rest_argv[0].startswith("--directory=") else rest_argv[0][2:]
+        rest_argv = rest_argv[1:]
+
+    if rest_argv and rest_argv[0] in SUBCOMMANDS:
+        return argparse.Namespace(
+            directory=leading_dir, shell_command=None, subcmd=rest_argv[0], rest=rest_argv[1:], passthrough=False,
+        )
+
+    p = argparse.ArgumentParser(
+        prog="israel1",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage=(
+            "israel1 auth [status|start|complete|login|logout] | israel1 dash [REGEX]\n"
+            "       israel1 submit [OPTS] (-c CMD | -- CMD...) | israel1 wait [OPTS] [ID|REGEX ...]\n"
+            "       israel1 status [ID|REGEX ...] | israel1 logs [-n 40] <ID|REGEX ...>\n"
+            "       israel1 put|get SRC... DST | israel1 [-C DIR] [-c CMD | [--] CMD ...]"
+        ),
+        description="NVIDIA Israel-1 (tlv01-ib-4) CLI: Teleport auth, H100 dashboards, Slurm submit/status/logs/wait, rsync, and passthrough.",
+        epilog=(
+            "Subcommands:\n"
+            "  israel1 auth [status|start|complete|login|logout]  Manage Teleport SSO (~4h TTL; use galaharoni@tau.ac.il)\n"
+            "  israel1 dash [REGEX]                               Cert TTL, free H100s/whole 8-GPU nodes, /home & Lustre, ETAs, 24h issues\n"
+            "  israel1 submit [OPTS] (-c CMD | -- CMD...)         Submit Slurm job without writing an .sbatch file (prints JOBID)\n"
+            "  israel1 status [ID|REGEX ...]                      Queue, pending start times, and sacct/24h issues\n"
+            "  israel1 logs [-n 40] [--head] [--err] <ID|REGEX>   Job StdOut/StdErr via scontrol+sacct (raw stdout for single job)\n"
+            "  israel1 wait [OPTS] [ID|REGEX ...]                 Zero-token wait (0=done, 1=fail/missing, 3=cert expired, 124=timeout, 130=SIGINT)\n"
+            "  israel1 put|get SRC... DST                         Multi-file rsync with --mkpath (relative remote -> /mnt/lustre/TAU/galaharoni)\n"
+            "  israel1 [-C DIR] [-c CMD | [--] CMD ...]           Run native remote Slurm/Unix commands (sbatch, scancel, srun, ls, enroot...)\n\n"
+            "Progress/errors go to stderr; data to stdout."
+        ),
+    )
+    p.add_argument("-C", "--directory", metavar="DIR", help=f"remote working dir (relative to {DEFAULT_BASE})")
+    p.add_argument("-c", "--shell-command", metavar="COMMAND", help="command interpreted by remote bash (with Slurm loaded)")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    args = p.parse_args(argv)
+    args.passthrough = args.command[:1] == ["--"]
+    if args.passthrough:
+        args.command = args.command[1:]
+    if args.shell_command is not None and args.command:
+        p.error("do not combine -c with a direct command")
+    if args.shell_command is None and not args.command:
+        p.error("a subcommand or remote command is required")
+    args.subcmd = None
+    args.rest = args.command
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    sub, rest = args.subcmd, args.rest
+
+    if sub == "auth":
+        return run_auth(rest)
+    if sub == "submit":
+        submit_argv = (["-C", args.directory, *rest] if (args.directory and "-C" not in rest and "--directory" not in rest) else rest)
+        return run_submit(submit_argv)
+    if sub in ("put", "push", "get", "pull"):
+        return run_transfer(sub, rest)
+    if sub == "wait":
+        return run_wait(rest)
+    if sub == "dash":
+        dp = argparse.ArgumentParser(prog="israel1 dash", description="One-screen cert TTL, H100 fleet, storage, and job ETAs.")
+        dp.add_argument("pattern", nargs="?", help="optional job-name/ID regex filter")
+        pat = dp.parse_args(rest).pattern
+        auth = get_auth_status()
+        print(format_auth_line(auth))
+        if not auth["valid"]:
+            return 3
+        print(f"=== NVIDIA Israel-1 ({LOGIN_NODE}) ===")
+        return emit_result(run_helper("dash", {"pattern": pat}))
+    if sub == "status":
+        sp = argparse.ArgumentParser(prog="israel1 status", description="Queue, pending starts, and sacct/24h issues.")
+        sp.add_argument("selectors", nargs="*", help="optional job IDs or job-name regexes")
+        require_auth()
+        jids, rgx = parse_selectors(sp.parse_args(rest).selectors)
+        return emit_result(run_helper("status", {"job_ids": jids, "regex": rgx}))
+    if sub == "logs":
+        lp = argparse.ArgumentParser(prog="israel1 logs", description="Show StdOut/StdErr for job IDs or job-name regex.")
+        lp.add_argument("-n", "--lines", type=int, default=40, help="lines to show (default: 40)")
+        lp.add_argument("--head", action="store_true", help="show first N lines")
+        lp.add_argument("--err", action="store_true", help="read StdErr instead of StdOut")
+        lp.add_argument("-v", "--verbose", action="store_true", help="always print header even for single job")
+        lp.add_argument("targets", nargs="+", help="job ID(s) or job-name regex (active or last 24h)")
+        la = lp.parse_args(rest)
+        require_auth()
+        cfg = {"targets": la.targets, "lines": la.lines, "head": la.head, "err": la.err, "verbose": la.verbose}
+        if args.directory:
+            cfg["base_dir"] = working_dir(args.directory)
+        return emit_result(run_helper("logs", cfg))
+
+    # Generic remote command passthrough (sbatch, scancel, srun, ls, find, enroot, ...)
+    if args.shell_command is None and not args.passthrough and rest:
+        if rest[0] == "cancel":
+            print("israel1: use 'israel1 scancel ...' (bare 'cancel' invokes CUPS).", file=sys.stderr)
+            return 2
+        if rest[0] == "ssh":
+            print("israel1: do not nest 'ssh'; run 'israel1 -c CMD' or 'israel1 CMD' directly (or 'tsh ssh galaharoni@tlv01-ib-4-login' for an interactive shell).", file=sys.stderr)
+            return 2
+
+    require_auth()
+    cmd = args.shell_command
+    if cmd is None:
+        toks = list(rest)
+        cmd = (
+            toks[0]
+            if (len(toks) == 1 and not args.passthrough and any(c in toks[0] for c in " \t\n;&|><$`\"'()"))
+            else "exec " + shlex.join(toks)
+        )
+    cd_dir = working_dir(args.directory) if args.directory is not None else DEFAULT_BASE
+    return subprocess.run(
+        ["ssh", *ssh_opts(use_mux=True), f"{REMOTE_USER}@{LOGIN_FQDN}", wrap_shell(cmd, cd_dir)],
+        check=False,
+    ).returncode
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)

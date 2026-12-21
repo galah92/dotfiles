@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$HOME/dotfiles/.skills/israel1/scripts/israel1" "$@"
