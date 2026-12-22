@@ -259,7 +259,8 @@ def build_submit_invocation(
     gpu_spec = str(args.gpus).strip()
     has_gpu = gpu_spec not in ("0", "", "none")
     acct = env.get("TAU_POWER_ACCOUNT", "gpu-tad-wolf_v2") if is_power else "gpu-research"
-    part = "gpu-tad-pool" if is_power else "killable"
+    part = args.partition or ("gpu-tad-pool" if is_power else "killable")
+    qos = args.qos if args.qos is not None else (env.get("TAU_POWER_QOS", "0.25_656c_40g") if is_power else None)
     sb = [
         "sbatch", "--parsable",
         f"--account={acct}", f"--partition={part}",
@@ -270,9 +271,9 @@ def build_submit_invocation(
         "--open-mode=append",
         f"--output={args.output}",
     ]
-    if is_power:
-        sb.append(f"--qos={env.get('TAU_POWER_QOS', '0.25_656c_40g')}")
-    else:
+    if qos:
+        sb.append(f"--qos={qos}")
+    if not is_power:
         sb.append("--requeue")
     if has_gpu:
         gres = f"gpu:{gpu_spec}" if (":" in gpu_spec or not is_power) else f"gpu:A100:{gpu_spec}"
@@ -330,24 +331,33 @@ def build_submit_invocation(
             lines += [
                 'if [ -f "requirements.txt" ]; then',
                 f'  NODE_VENV="/tmp/{user}-venv-$(sha256sum requirements.txt | cut -c1-12)"',
+                "  rc=0",
                 "  (",
                 "    flock -x 201",
                 '    if [ ! -f "$NODE_VENV/.ready" ]; then',
                 '      rm -rf "$NODE_VENV"',
-                '      uv venv "$NODE_VENV" --python 3.12',
-                '      timeout 300 uv pip install --python "$NODE_VENV/bin/python" -r requirements.txt',
-                '      touch "$NODE_VENV/.ready"',
+                '      uv venv "$NODE_VENV" --python 3.12 && \\',
+                '        timeout 600 uv pip install --python "$NODE_VENV/bin/python" -r requirements.txt && \\',
+                '        touch "$NODE_VENV/.ready"',
+                "      st=$?",
+                '      [ "$st" -eq 0 ] || { rm -rf "$NODE_VENV"; exit "$st"; }',
                 "    fi",
-                '  ) 201>"${NODE_VENV}.lock" || { rc=$?; [ "$rc" -eq 124 ] && requeue_bad_node "venv-setup-timeout"; exit "$rc"; }',
+                '  ) 201>"${NODE_VENV}.lock" || rc=$?',
+                '  [ "$rc" -eq 0 ] || { [ "$rc" -eq 124 ] && requeue_bad_node "venv-setup-timeout"; exit "$rc"; }',
                 '  export PY="$NODE_VENV/bin/python" PATH="$NODE_VENV/bin:$PATH"',
                 "fi",
             ]
         if has_gpu:
+            torch_check = (
+                'needs_torch = pathlib.Path("requirements.txt").is_file() and bool(re.search(r"(?im)^torch\\b", pathlib.Path("requirements.txt").read_text(errors="ignore")))'
+                if not args.py else "needs_torch = False"
+            )
             lines += [
                 'timeout 60 "${PY:-python3}" -c \'',
-                "import importlib.util, multiprocessing as mp",
+                "import importlib.util, multiprocessing as mp, pathlib, re",
                 "mp.Lock()",
-                'if importlib.util.find_spec("torch"):',
+                torch_check,
+                'if needs_torch or importlib.util.find_spec("torch"):',
                 "    import torch",
                 "    assert torch.cuda.is_available()",
                 '    x = torch.randn(512, 512, device="cuda")',
@@ -375,10 +385,12 @@ def run_submit(target_name: str, user: str, env: dict[str, str], argv: list[str]
     sp.add_argument("--dep", default=None, help="Slurm --dependency spec, e.g. afterok:12345")
     sp.add_argument("--exclude", default=None, help="comma-separated nodes to exclude")
     sp.add_argument("--output", default="logs/%x-%j.out", help="log path relative to cwd (default: logs/%%x-%%j.out)")
+    sp.add_argument("--partition", default=None, help=f"Slurm partition (default: {'gpu-tad-pool' if is_power else 'killable'})")
+    sp.add_argument("--qos", default=None, help="Slurm QoS (default: TAU_POWER_QOS on Power)")
     sp.add_argument("--py", default=None, help="explicit python executable path (skips auto-venv)")
-    sp.add_argument("--sbatch", action="append", default=[], metavar="FLAG", help="extra raw sbatch flag (repeatable)")
+    sp.add_argument("--sbatch", action="append", default=[], metavar="FLAG", help="extra raw sbatch flag, use = e.g. --sbatch=--exclusive (repeatable)")
     sp.add_argument("--dry-run", action="store_true", help="print sbatch command and script without submitting")
-    sp.add_argument("-c", "--shell-command", metavar="COMMAND", help="shell command string to run in the job")
+    sp.add_argument("-c", "--cmd", "--shell-command", dest="shell_command", metavar="COMMAND", help="shell command string to run in the job")
     sp.add_argument("cmd", nargs=argparse.REMAINDER, help="command to run (prefix with -- if it has flags)")
     args = sp.parse_args(argv)
 
@@ -408,11 +420,11 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
     prog = f"tau {'all' if multi else target_names[0]} wait"
     wp = argparse.ArgumentParser(prog=prog)
     wp.add_argument("--interval", type=int, default=60, help="poll interval seconds (default: 60)")
-    wp.add_argument("--timeout", type=int, default=14400, help="max wait seconds before exit 124 (default: 14400)")
+    wp.add_argument("--timeout", type=int, default=28800, help="max wait seconds before exit 124 (default: 28800)")
     wp.add_argument("--no-fail-fast", action="store_true", help="keep waiting even if one job fails")
     wp.add_argument("--fail-on-cancel", action="store_true", help="treat CANCELLED as failure")
     wp.add_argument("--until-log", metavar="REGEX", help="exit 0 when job log(s) match REGEX")
-    wp.add_argument("--any", dest="any_log", action="store_true", help="exit on first --until-log match")
+    wp.add_argument("--any", dest="any_done", action="store_true", help="exit 0 as soon as ANY tracked job completes (or matches --until-log)")
     wp.add_argument("selectors", nargs="*", help="job IDs (cs:<id>/power:<id> for 'all') or job-name regex")
     wargs = wp.parse_args(argv)
 
@@ -433,6 +445,7 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
     sacct_starts: dict[str, str | None] = {c: None for c in clusters}
     tracked: dict[str, set[str]] = {c: set() for c in clusters}
     baseline_bad: set[str] | None = None
+    baseline_done: set[str] | None = None
     log_hits: dict[str, str] = {}
     warned_wedged: set[str] = set()
     last_sig, ssh_errs, missing_polls, seen_any, t0 = None, 0, 0, False, time.monotonic()
@@ -450,6 +463,10 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
         for row in rows[:3]:
             c, j = (row[0].split(":", 1) if (multi and ":" in row[0]) else (clusters[0], row[0]))
             by_c.setdefault(c, []).append(j)
+            st, ec, node, elap = row[2], row[3], row[4], row[5]
+            if ec == "0:53" or st.startswith("NODE_FAIL") or (st.startswith("FAILED") and elap.startswith("00:00:0") and elap[-1:] <= "5"):
+                ex = f" — resubmit with --exclude={node}" if node and node not in ("None", "(null)") else ""
+                print(f"[tau wait] HINT: job {row[0]} hit {st} ({ec}) on {node} in {elap} (likely broken node prolog/HW kill{ex})", file=sys.stderr, flush=True)
         if by_c:
             print("=== FAILURE LOG TAILS (last 15 lines) ===", file=sys.stderr, flush=True)
             for c, jids in by_c.items():
@@ -519,6 +536,7 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
 
         if baseline_bad is None:
             baseline_bad = set() if explicit else raw_bad
+            baseline_done = set() if explicit else set(done_keys)
             if not explicit:
                 bad = []
 
@@ -545,7 +563,7 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
             last_sig = sig
 
         if log_hits:
-            need_all = len(explicit) > 1 and not wargs.any_log and not regex_str
+            need_all = len(explicit) > 1 and not wargs.any_done and not regex_str
             if (not need_all) or all(k in log_hits or k in done_keys for k in explicit):
                 print(f"=== LOG MILESTONE MATCHED ({wargs.until_log}) ===", file=sys.stderr, flush=True)
                 print("\n".join(list(log_hits.values())[:20]), flush=True)
@@ -558,6 +576,13 @@ def run_wait(target_names: list[str], user: str, env: dict[str, str], argv: list
             if active:
                 print(f"=== STILL ACTIVE ({len(active)}) ===\n{fmt_rows(active)}", file=sys.stderr, flush=True)
             return 1
+
+        new_done = [r for r in done if baseline_done is None or r[0] not in baseline_done]
+        if wargs.any_done and not wargs.until_log and new_done and active:
+            print(f"=== JOB COMPLETED ({len(new_done)} done, {len(active)} still active) ===", file=sys.stderr, flush=True)
+            print(fmt_rows(new_done[-20:]), flush=True)
+            print(f"=== STILL ACTIVE ({len(active)}) ===\n{fmt_rows(active)}", file=sys.stderr, flush=True)
+            return 0
 
         if not active:
             if not (seen_any or done or cancelled):
@@ -599,9 +624,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "  tau dash [REGEX]                 Local GPU + VPN + CS & Power free GPUs/quota/RAM/CPU/storage + ETAs\n"
             "  tau <cs|power> submit [OPTS] ... Submit Slurm job without writing an .sbatch file (prints JOBID)\n"
             "  tau <t> status [ID|REGEX ...]    Queue, pending start times, and sacct/24h issues\n"
-            "  tau <t> logs [-n 40] <ID|REGEX>  Job StdOut/StdErr via scontrol+sacct (raw stdout for single job)\n"
-            "  tau <t> wait [OPTS] [SEL ...]    Zero-token wait (0=done, 1=fail/missing, 124=timeout, 3=VPN, 130=SIGINT)\n"
-            "  tau <t> requeue <ID> [--exclude] Safely requeuehold, update ExcNodeList while PENDING, and release\n"
+            "  tau <t> logs [-n 40] [-g REGEX] <ID|REGEX>  Job StdOut/StdErr via scontrol+sacct (raw stdout for single job)\n"
+            "  tau <t> wait [--any] [OPTS] [SEL ...]       Zero-token wait (0=done, 1=fail/missing, 124=timeout, 3=VPN, 130=SIGINT)\n"
+            "  tau <t> requeue <ID...> [--exclude]         Safely requeuehold, update ExcNodeList while PENDING, and release\n"
             "  tau <t> put|get SRC... DST       Multi-file rsync (--mkpath on put, mkdir -p on get; push/pull aliases)\n"
             "  tau <t> [--] CMD ...             Run native remote Unix/Slurm commands (sbatch, scancel, tail, find...)\n\n"
             "Target <t> is required (power, cs, all). Progress/errors go to stderr; data to stdout."
@@ -688,22 +713,26 @@ def main(argv: list[str] | None = None) -> int:
         return emit_result(run_helper(args.target, user, env, "status", {"job_ids": c_ids[args.target], "regex": rgx}))
     if sub == "logs":
         lp = argparse.ArgumentParser(prog=f"tau {args.target} logs", description="Show StdOut/StdErr for Slurm job IDs or job-name regex.")
-        lp.add_argument("-n", "--lines", dest="lines", type=int, default=40, help="lines to show (default: 40)")
+        lp.add_argument("-n", "--lines", "--tail", dest="lines", type=int, default=40, help="lines to show (default: 40)")
+        lp.add_argument("-g", "--grep", dest="grep", default=None, help="filter lines matching REGEX before -n/--head")
         lp.add_argument("--head", action="store_true", help="show first N lines")
         lp.add_argument("--err", action="store_true", help="read StdErr instead of StdOut")
         lp.add_argument("-v", "--verbose", action="store_true", help="always print header even for single job")
         lp.add_argument("targets", nargs="+", help="job ID(s) or job-name regex (active or last 24h)")
         la = lp.parse_args(rest)
+        if la.grep:
+            re.compile(la.grep)
         return emit_result(run_helper(args.target, user, env, "logs", {
-            "targets": la.targets, "lines": la.lines, "head": la.head, "err": la.err,
+            "targets": la.targets, "lines": la.lines, "grep": la.grep, "head": la.head, "err": la.err,
             "verbose": la.verbose, "base_dir": working_dir(args.target, user, args.directory),
         }))
     if sub == "requeue":
         rp = argparse.ArgumentParser(prog=f"tau {args.target} requeue", description="Requeuehold, update ExcNodeList while PENDING, and release.")
-        rp.add_argument("job_id")
+        rp.add_argument("job_ids", nargs="+", help="job ID(s), space- or comma-separated")
         rp.add_argument("--exclude", help="comma-separated node(s) to exclude (default: current NodeList)")
         ra = rp.parse_args(rest)
-        return emit_result(run_helper(args.target, user, env, "requeue", {"job_id": ra.job_id, "exclude": ra.exclude}, timeout=45))
+        jids = [p.strip() for raw in ra.job_ids for p in raw.split(",") if p.strip()]
+        return emit_result(run_helper(args.target, user, env, "requeue", {"job_ids": jids, "exclude": ra.exclude}, timeout=max(45, 20 * len(jids))))
     if sub in {"put", "push", "get", "pull"}:
         return run_transfer(args.target, user, env, sub, rest)
     if sub == "cancel":
@@ -711,6 +740,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if sub == "ssh":
         print(f"tau {args.target}: do not nest 'ssh'; run 'tau {args.target} -c CMD' or 'tau {args.target} CMD' directly.", file=sys.stderr)
+        return 2
+    if sub in {"run", "exec"}:
+        print(f"tau {args.target}: no '{sub}' subcommand; run 'tau {args.target} -c CMD' or 'tau {args.target} CMD' directly.", file=sys.stderr)
+        return 2
+    if sub == "sh" and len(rest) == 1 and any(c in rest[0] for c in " \t\n;&|><$`\"'()"):
+        print(f"tau {args.target}: use 'tau {args.target} -c CMD' instead of 'sh CMD'.", file=sys.stderr)
         return 2
 
     # Generic remote command execution (sbatch, scancel, tail, head, find, etc.)

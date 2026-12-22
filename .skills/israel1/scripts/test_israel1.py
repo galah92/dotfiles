@@ -86,15 +86,18 @@ class ParseAndPathsTest(unittest.TestCase):
             self.assertEqual(captured[0][-2], f":{i1.DEFAULT_BASE}/r/b.json")
             self.assertEqual(captured[0][-1], str(dst))
 
-    def test_cancel_and_ssh_guardrails(self):
-        buf = io.StringIO()
-        with mock.patch("sys.stderr", buf):
-            self.assertEqual(i1.main(["cancel", "123"]), 2)
-            self.assertIn("scancel", buf.getvalue())
-        buf = io.StringIO()
-        with mock.patch("sys.stderr", buf):
-            self.assertEqual(i1.main(["ssh", "foo"]), 2)
-            self.assertIn("tsh ssh", buf.getvalue())
+    def test_cancel_ssh_run_exec_sh_guardrails(self):
+        for argv, needle in (
+            (["cancel", "123"], "scancel"),
+            (["ssh", "foo"], "tsh ssh"),
+            (["run", "ls"], "-c CMD"),
+            (["exec", "ls"], "-c CMD"),
+            (["sh", "ls -la && pwd"], "-c CMD"),
+        ):
+            buf = io.StringIO()
+            with mock.patch("sys.stderr", buf):
+                self.assertEqual(i1.main(argv), 2)
+                self.assertIn(needle, buf.getvalue())
 
     def test_ls_passes_through_to_remote(self):
         captured = []
@@ -129,14 +132,17 @@ class ParseAndPathsTest(unittest.TestCase):
         self.assertIn("--dependency=afterok:5257", out)
         self.assertIn("source /mnt/lustre/TAU/galaharoni/.env", out)
         self.assertIn("PYTORCH_CUDA_ALLOC_CONF", out)
+        self.assertIn("host=$(hostname) job=$SLURM_JOB_ID", out)
         self.assertIn("uv run python -m src.train --lr 1e-4", out)
+        script = "#!/bin/bash\n" + out.split("#!/bin/bash\n", 1)[1]
+        self.assertEqual(subprocess.run(["bash", "-n"], input=script, text=True).returncode, 0)
 
-    def test_submit_cpu_only_and_shell_cmd(self):
+    def test_submit_cpu_only_and_cmd_alias(self):
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf):
             rc = i1.main([
                 "submit", "--gpus", "0", "--cpus", "8", "--dry-run",
-                "-c", "uv sync && echo done",
+                "--cmd", "uv sync && echo done",
             ])
         self.assertEqual(rc, 0)
         out = buf.getvalue()
@@ -236,6 +242,34 @@ class WaitTest(unittest.TestCase):
         txt = err.getvalue()
         self.assertEqual(txt.count("0-byte log after 00:07:00"), 1)
         self.assertIn("NODE_FAIL (0:53) on cnode005", txt)
+        self.assertIn("--sbatch=--exclude=cnode005", txt)
+
+    def test_wait_any_and_short_cert_warning(self):
+        short_auth = {**self._auth_ok(), "remaining_sec": 1200.0}
+        p1 = subprocess.CompletedProcess([], 0, json.dumps({
+            "sacct_start": "2026-12-20T10:00:00",
+            "active": [["1", "j1", "R", "01:00", "04:00:00", "cnode001", "None"], ["2", "j2", "R", "01:00", "04:00:00", "cnode002", "None"]],
+            "done": [], "bad": [], "cancelled": [], "log_hits": {}, "wedged": [],
+        }), "")
+        p2 = subprocess.CompletedProcess([], 0, json.dumps({
+            "sacct_start": "2026-12-20T10:00:00",
+            "active": [["2", "j2", "R", "02:00", "04:00:00", "cnode002", "None"]],
+            "done": [["1", "j1", "COMPLETED", "0:0", "cnode001", "00:02:00"]],
+            "bad": [], "cancelled": [], "log_hits": {}, "wedged": [],
+        }), "")
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(i1, "get_auth_status", return_value=short_auth),
+            mock.patch.object(i1, "run_helper", side_effect=[p1, p2]),
+            mock.patch.object(i1.time, "sleep"),
+            mock.patch("sys.stdout", out),
+            mock.patch("sys.stderr", err),
+        ):
+            rc = i1.run_wait(["--any", "1", "2"])
+        self.assertEqual(rc, 0)
+        self.assertIn("1 | j1 | COMPLETED", out.getvalue())
+        self.assertIn("JOB COMPLETED (1 done, 1 still active)", err.getvalue())
+        self.assertEqual(err.getvalue().count("WARN: Teleport cert expires"), 1)
 
 
 class HelperTest(unittest.TestCase):
@@ -272,6 +306,15 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("likely broken node prolog/HW kill", err.getvalue())
         self.assertIn("--sbatch=--exclude=cnode014", err.getvalue())
+
+    def test_cmd_logs_grep(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "j-302.out"
+            log.write_text("init\n[PROGRESS] step=10/100\ndebug\n[PROGRESS] step=50/100\n", encoding="utf-8")
+            out = io.StringIO()
+            with mock.patch.object(sh, "resolve_log", return_value=str(log)), mock.patch("sys.stdout", out):
+                rc = sh.cmd_logs({"targets": ["302"], "lines": 1, "grep": r"\[PROGRESS\]", "head": False, "err": False, "verbose": False, "base_dir": td})
+            self.assertEqual((rc, out.getvalue()), (0, "[PROGRESS] step=50/100\n"))
 
     def test_callback_err_preferred_username_hint(self):
         err = io.StringIO()

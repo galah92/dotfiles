@@ -284,6 +284,7 @@ def cmd_status(cfg):
 
 def cmd_logs(cfg):
     n_lines, head_mode, use_err, verbose = cfg["lines"], cfg["head"], cfg["err"], bool(cfg.get("verbose"))
+    grep_pat = re.compile(cfg["grep"]) if cfg.get("grep") else None
     base_dir = os.path.expandvars(cfg["base_dir"])
     user = os.environ.get("USER") or cfg.get("user", "galaharoni")
     resolved, rc = [], 0
@@ -326,8 +327,11 @@ def cmd_logs(cfg):
             rc = 1
             continue
         sz = os.path.getsize(path)
-        text = read_tail(path, sz if head_mode else 262144)
-        chunk = (text.splitlines()[:n_lines] if head_mode else text.splitlines()[-n_lines:]) if text else []
+        text = read_tail(path, sz if head_mode else (1048576 if grep_pat else 262144))
+        lines = text.splitlines() if text else []
+        if grep_pat:
+            lines = [ln for ln in lines if grep_pat.search(ln)]
+        chunk = lines[:n_lines] if head_mode else lines[-n_lines:]
         if show_headers:
             print(f"=== {label} ({path}, {sz} bytes) ===")
         if chunk:

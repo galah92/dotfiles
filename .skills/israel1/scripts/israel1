@@ -531,11 +531,11 @@ def run_transfer(mode: str, argv: list[str]) -> int:
 def run_wait(argv: list[str]) -> int:
     wp = argparse.ArgumentParser(prog="israel1 wait", description="Zero-token blocking wait for Israel-1 Slurm jobs.")
     wp.add_argument("--interval", type=int, default=60, help="poll interval seconds (default: 60)")
-    wp.add_argument("--timeout", type=int, default=14400, help="max wait seconds before exit 124 (default: 14400)")
+    wp.add_argument("--timeout", type=int, default=28800, help="max wait seconds before exit 124 (default: 28800)")
     wp.add_argument("--no-fail-fast", action="store_true", help="keep waiting even if one job fails")
     wp.add_argument("--fail-on-cancel", action="store_true", help="treat CANCELLED as failure")
     wp.add_argument("--until-log", metavar="REGEX", help="exit 0 when job log(s) match REGEX")
-    wp.add_argument("--any", "--until-log-any", dest="any_log", action="store_true", help="exit on first --until-log match")
+    wp.add_argument("--any", "--until-log-any", dest="any_done", action="store_true", help="exit 0 as soon as ANY tracked job completes (or matches --until-log)")
     wp.add_argument("selectors", nargs="*", help="job IDs or job-name regex")
     wargs = wp.parse_args(argv)
 
@@ -554,12 +554,19 @@ def run_wait(argv: list[str]) -> int:
     sacct_start: str | None = None
     tracked: set[str] = set()
     baseline_bad: set[str] | None = None
+    baseline_done: set[str] | None = None
     log_hits: dict[str, str] = {}
     warned_wedged: set[str] = set()
+    warned_cert = False
     last_sig, ssh_errs, missing_polls, seen_any, t0 = None, 0, 0, False, time.monotonic()
 
     def dump_fail_tails(rows: list[list[str]]) -> None:
         jids = [r[0] for r in rows[:3]]
+        for row in rows[:3]:
+            st, ec, node, elap = row[2], row[3], row[4], row[5]
+            if ec == "0:53" or st.startswith("NODE_FAIL") or (st.startswith("FAILED") and elap.startswith("00:00:0") and elap[-1:] <= "5"):
+                ex = f" — resubmit with --sbatch=--exclude={node}" if node and node not in ("None", "(null)") else ""
+                print(f"[israel1 wait] HINT: job {row[0]} hit {st} ({ec}) on {node} in {elap} (likely broken node prolog/HW kill{ex})", file=sys.stderr, flush=True)
         if jids:
             print("=== FAILURE LOG TAILS (last 15 lines) ===", file=sys.stderr, flush=True)
             r = run_helper("logs", {"targets": jids, "lines": 15, "head": False, "err": False, "verbose": True}, timeout=20)
@@ -577,6 +584,13 @@ def run_wait(argv: list[str]) -> int:
                 file=sys.stderr, flush=True,
             )
             return 3
+        if not warned_cert and float(auth["remaining_sec"]) < 2700:
+            warned_cert = True
+            print(
+                f"[israel1 wait] WARN: Teleport cert expires in {fmt_duration(float(auth['remaining_sec']))} — "
+                "consider refreshing via 'israel1 auth start' if jobs will run longer.",
+                file=sys.stderr, flush=True,
+            )
 
         res = run_helper("poll", {
             "job_ids": job_ids, "tracked": sorted(tracked), "regex": regex_str,
@@ -626,6 +640,7 @@ def run_wait(argv: list[str]) -> int:
 
         if baseline_bad is None:
             baseline_bad = set() if explicit else raw_bad
+            baseline_done = set() if explicit else set(done_keys)
             if not explicit:
                 bad = []
 
@@ -655,7 +670,7 @@ def run_wait(argv: list[str]) -> int:
             last_sig = sig
 
         if log_hits:
-            need_all = len(explicit) > 1 and not wargs.any_log and not regex_str
+            need_all = len(explicit) > 1 and not wargs.any_done and not regex_str
             if (not need_all) or all(k in log_hits or k in done_keys for k in explicit):
                 print(f"=== LOG MILESTONE MATCHED ({wargs.until_log}) ===", file=sys.stderr, flush=True)
                 print("\n".join(list(log_hits.values())[:20]), flush=True)
@@ -668,6 +683,13 @@ def run_wait(argv: list[str]) -> int:
             if active:
                 print(f"=== STILL ACTIVE ({len(active)}) ===\n{fmt_rows(active)}", file=sys.stderr, flush=True)
             return 1
+
+        new_done = [r for r in done if baseline_done is None or r[0] not in baseline_done]
+        if wargs.any_done and not wargs.until_log and new_done and active:
+            print(f"=== JOB COMPLETED ({len(new_done)} done, {len(active)} still active) ===", file=sys.stderr, flush=True)
+            print(fmt_rows(new_done[-20:]), flush=True)
+            print(f"=== STILL ACTIVE ({len(active)}) ===\n{fmt_rows(active)}", file=sys.stderr, flush=True)
+            return 0
 
         if not active:
             if not (seen_any or done or cancelled):
@@ -730,6 +752,7 @@ def build_submit_invocation(args: argparse.Namespace) -> tuple[str, list[str], s
         "export PYTHONUNBUFFERED=1\n"
         'export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"\n'
         'cd -- "${SLURM_SUBMIT_DIR:-$PWD}"\n'
+        'echo "== $(date -Is) host=$(hostname) job=$SLURM_JOB_ID gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || echo none) =="\n'
         f"{body_cmd}\n"
     )
     return cwd, sb, script
@@ -749,9 +772,9 @@ def run_submit(argv: list[str]) -> int:
     sp.add_argument("--time", default="04:00:00", help="walltime HH:MM:SS (default: 04:00:00)")
     sp.add_argument("--dep", default=None, help="Slurm --dependency spec, e.g. afterok:5257")
     sp.add_argument("--output", default="logs/%x-%j.out", help="log path relative to cwd (default: logs/%%x-%%j.out)")
-    sp.add_argument("--sbatch", action="append", default=[], metavar="FLAG", help="extra raw sbatch flag (repeatable)")
+    sp.add_argument("--sbatch", action="append", default=[], metavar="FLAG", help="extra raw sbatch flag, use = e.g. --sbatch=--exclude=cnode014 (repeatable)")
     sp.add_argument("--dry-run", action="store_true", help="print sbatch command and script without submitting")
-    sp.add_argument("-c", "--shell-command", metavar="COMMAND", help="shell command string to run in the job")
+    sp.add_argument("-c", "--cmd", "--shell-command", dest="shell_command", metavar="COMMAND", help="shell command string to run in the job")
     sp.add_argument("cmd", nargs=argparse.REMAINDER, help="command to run (prefix with -- if it has flags)")
     args = sp.parse_args(argv)
 
@@ -806,8 +829,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "  israel1 dash [REGEX]                               Cert TTL, free H100s/whole 8-GPU nodes, /home & Lustre, ETAs, 24h issues\n"
             "  israel1 submit [OPTS] (-c CMD | -- CMD...)         Submit Slurm job without writing an .sbatch file (prints JOBID)\n"
             "  israel1 status [ID|REGEX ...]                      Queue, pending start times, and sacct/24h issues\n"
-            "  israel1 logs [-n 40] [--head] [--err] <ID|REGEX>   Job StdOut/StdErr via scontrol+sacct (raw stdout for single job)\n"
-            "  israel1 wait [OPTS] [ID|REGEX ...]                 Zero-token wait (0=done, 1=fail/missing, 3=cert expired, 124=timeout, 130=SIGINT)\n"
+            "  israel1 logs [-n 40] [-g REGEX] <ID|REGEX>         Job StdOut/StdErr via scontrol+sacct (raw stdout for single job)\n"
+            "  israel1 wait [--any] [OPTS] [ID|REGEX ...]         Zero-token wait (0=done, 1=fail/missing, 3=cert expired, 124=timeout, 130=SIGINT)\n"
             "  israel1 put|get SRC... DST                         Multi-file rsync with --mkpath (relative remote -> /mnt/lustre/TAU/galaharoni)\n"
             "  israel1 [-C DIR] [-c CMD | [--] CMD ...]           Run native remote Slurm/Unix commands (sbatch, scancel, srun, ls, enroot...)\n\n"
             "Progress/errors go to stderr; data to stdout."
@@ -861,14 +884,17 @@ def main(argv: list[str] | None = None) -> int:
         return emit_result(run_helper("status", {"job_ids": jids, "regex": rgx}))
     if sub == "logs":
         lp = argparse.ArgumentParser(prog="israel1 logs", description="Show StdOut/StdErr for job IDs or job-name regex.")
-        lp.add_argument("-n", "--lines", type=int, default=40, help="lines to show (default: 40)")
+        lp.add_argument("-n", "--lines", "--tail", dest="lines", type=int, default=40, help="lines to show (default: 40)")
+        lp.add_argument("-g", "--grep", dest="grep", default=None, help="filter lines matching REGEX before -n/--head")
         lp.add_argument("--head", action="store_true", help="show first N lines")
         lp.add_argument("--err", action="store_true", help="read StdErr instead of StdOut")
         lp.add_argument("-v", "--verbose", action="store_true", help="always print header even for single job")
         lp.add_argument("targets", nargs="+", help="job ID(s) or job-name regex (active or last 24h)")
         la = lp.parse_args(rest)
+        if la.grep:
+            re.compile(la.grep)
         require_auth()
-        cfg = {"targets": la.targets, "lines": la.lines, "head": la.head, "err": la.err, "verbose": la.verbose}
+        cfg = {"targets": la.targets, "lines": la.lines, "grep": la.grep, "head": la.head, "err": la.err, "verbose": la.verbose}
         if args.directory:
             cfg["base_dir"] = working_dir(args.directory)
         return emit_result(run_helper("logs", cfg))
@@ -880,6 +906,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if rest[0] == "ssh":
             print("israel1: do not nest 'ssh'; run 'israel1 -c CMD' or 'israel1 CMD' directly (or 'tsh ssh galaharoni@tlv01-ib-4-login' for an interactive shell).", file=sys.stderr)
+            return 2
+        if rest[0] in ("run", "exec"):
+            print(f"israel1: no '{rest[0]}' subcommand; run 'israel1 -c CMD' or 'israel1 CMD' directly.", file=sys.stderr)
+            return 2
+        if rest[0] == "sh" and len(rest) == 2 and any(c in rest[1] for c in " \t\n;&|><$`\"'()"):
+            print("israel1: use 'israel1 -c CMD' instead of 'sh CMD'.", file=sys.stderr)
             return 2
 
     require_auth()

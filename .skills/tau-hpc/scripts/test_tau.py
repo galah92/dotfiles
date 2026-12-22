@@ -84,6 +84,12 @@ class TestParsingAndConfig(unittest.TestCase):
                 ["# cwd: /scratch300/alice/rproj", "--account=acct_x", "--qos=qos_y", "--gres=gpu:H100:1", "--dependency=afterok:99", "export HOME=/scratch300/alice", "python -m src.train"],
                 ["--requeue"],
             ),
+            (
+                "power-override",
+                ["power", "submit", "-C", "rproj", "--dry-run", "--partition", "gpu-general-pool", "--qos", "public", "--cmd", "python -m src.train"],
+                ["--partition=gpu-general-pool", "--qos=public", "python -m src.train"],
+                ["--partition=gpu-tad-pool", "--qos=qos_y"],
+            ),
         ):
             buf = io.StringIO()
             with mock.patch.dict(os.environ, {"TAU_USERNAME": "alice", "TAU_POWER_ACCOUNT": "acct_x", "TAU_POWER_QOS": "qos_y"}, clear=True):
@@ -97,6 +103,40 @@ class TestParsingAndConfig(unittest.TestCase):
                 self.assertNotIn(needle, out)
             script = "#!/bin/bash\n" + out.split("#!/bin/bash\n", 1)[1]
             self.assertEqual(subprocess.run(["bash", "-n"], input=script, text=True).returncode, 0)
+
+    def test_cs_submit_venv_timeout_does_not_poison_ready_marker(self):
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"TAU_USERNAME": "alice"}, clear=True), contextlib.redirect_stdout(buf):
+            self.assertEqual(remote.main(["cs", "submit", "--dry-run", "--gpus", "0", "--", "echo", "hi"]), 0)
+        script = "#!/bin/bash\n" + buf.getvalue().split("#!/bin/bash\n", 1)[1]
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            (td_p / "requirements.txt").write_text("numpy\n", encoding="utf-8")
+            fake_bin = td_p / "bin"
+            fake_bin.mkdir()
+            # Fake df reports plenty of /tmp space; fake uv creates venv dir; fake timeout returns 124
+            (fake_bin / "df").write_text("#!/bin/sh\nprintf 'Avail\\n 100G\\n'\n", encoding="utf-8")
+            (fake_bin / "uv").write_text("#!/bin/sh\nmkdir -p \"$2\"\n", encoding="utf-8")
+            (fake_bin / "timeout").write_text("#!/bin/sh\nexit 124\n", encoding="utf-8")
+            (fake_bin / "scontrol").write_text("#!/bin/sh\necho SCONTROL \"$@\"\n", encoding="utf-8")
+            for name in ("df", "uv", "timeout", "scontrol"):
+                (fake_bin / name).chmod(0o755)
+            # Redirect /tmp/alice-venv-* inside td so we don't touch /tmp
+            test_script = script.replace("/tmp/alice-venv-", f"{td}/alice-venv-").replace("/tmp/alice-", f"{td}/alice-")
+            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "SLURM_SUBMIT_DIR": td, "SLURM_JOB_ID": "42", "SLURM_RESTART_COUNT": "0"}
+            r = subprocess.run(["bash"], input=test_script, text=True, capture_output=True, env=env, check=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("[HW_PREFLIGHT_FAIL] reason=venv-setup-timeout", r.stdout)
+            self.assertIn("SCONTROL requeuehold 42", r.stdout)
+            self.assertEqual(list(td_p.glob("alice-venv-*/.ready")), [])
+
+    def test_run_exec_sh_guardrails(self):
+        for argv in (["cs", "run", "ls"], ["cs", "exec", "ls"], ["cs", "sh", "ls -la && pwd"]):
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"TAU_USERNAME": "alice", "TAU_PASSWORD": "pw"}, clear=True), contextlib.redirect_stderr(err):
+                rc = remote.main(argv)
+            self.assertEqual(rc, 2)
+            self.assertIn("-c CMD", err.getvalue())
 
 
 class TestSshAndTransfer(unittest.TestCase):
@@ -183,15 +223,50 @@ class TestWaitStateMachine(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("101 | j1 | COMPLETED", out.getvalue())
 
-    def test_wait_fail_fast_prints_tail_to_stderr(self):
-        poll = self._poll_res(bad=[["101", "job1", "FAILED", "1:0", "n-801", "00:00:05"]])
-        log_res = subprocess.CompletedProcess([], 0, "Traceback: boom\n", "")
+    def test_wait_fail_fast_prints_tail_and_053_hint_even_with_existing_log(self):
+        poll = self._poll_res(bad=[["101", "job1", "FAILED", "0:53", "n-301", "00:00:01"]])
+        log_res = subprocess.CompletedProcess([], 0, "prior run output before preemption\n", "")
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(remote, "run_helper", side_effect=[poll, log_res]), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = remote.run_wait(["cs"], "alice", {}, ["101"])
         self.assertEqual((rc, out.getvalue()), (1, ""))
-        self.assertIn("Traceback: boom", err.getvalue())
+        self.assertIn("prior run output", err.getvalue())
+        self.assertIn("--exclude=n-301", err.getvalue())
+
+    def test_wait_any_exits_on_first_completion(self):
+        p1 = self._poll_res(active=[["1", "j1", "R", "1:00", "1:00:00", "n-1", "None"], ["2", "j2", "R", "1:00", "1:00:00", "n-2", "None"]])
+        p2 = self._poll_res(
+            active=[["2", "j2", "R", "2:00", "1:00:00", "n-2", "None"]],
+            done=[["1", "j1", "COMPLETED", "0:0", "n-1", "00:02:00"]],
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(remote, "run_helper", side_effect=[p1, p2]), \
+             mock.patch.object(remote.time, "sleep"), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = remote.run_wait(["cs"], "alice", {}, ["--any", "1", "2"])
+        self.assertEqual(rc, 0)
+        self.assertIn("1 | j1 | COMPLETED", out.getvalue())
+        self.assertIn("JOB COMPLETED (1 done, 1 still active)", err.getvalue())
+        self.assertIn("2 | j2 | R", err.getvalue())
+
+    def test_wait_any_regex_ignores_baseline_done(self):
+        p1 = self._poll_res(
+            active=[["2", "exp_b", "R", "1:00", "1:00:00", "n-2", "None"], ["3", "exp_c", "R", "1:00", "1:00:00", "n-3", "None"]],
+            done=[["1", "exp_a", "COMPLETED", "0:0", "n-1", "00:02:00"]],
+        )
+        p2 = self._poll_res(
+            active=[["3", "exp_c", "R", "2:00", "1:00:00", "n-3", "None"]],
+            done=[["1", "exp_a", "COMPLETED", "0:0", "n-1", "00:02:00"], ["2", "exp_b", "COMPLETED", "0:0", "n-2", "00:02:00"]],
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(remote, "run_helper", side_effect=[p1, p2]), \
+             mock.patch.object(remote.time, "sleep"), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = remote.run_wait(["cs"], "alice", {}, ["--any", "exp_"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("exp_a", out.getvalue())
+        self.assertIn("2 | exp_b | COMPLETED", out.getvalue())
 
     def test_wait_until_log_multi_id_waits_for_all(self):
         p1 = self._poll_res(active=[["1", "j1", "R", "1:00", "1:00:00", "n-1", "None"], ["2", "j2", "R", "1:00", "1:00:00", "n-2", "None"]],
@@ -283,6 +358,22 @@ class TestSlurmHelper(unittest.TestCase):
         self.assertIn("file not found", err2.getvalue())
         self.assertIn("prolog/HW kill", err2.getvalue())
         self.assertIn("--exclude=n-301", err2.getvalue())
+
+    def test_logs_grep_and_multi_requeue(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "job.out"
+            log.write_text("noise\n[PROGRESS] step=1/10\nmore noise\n[PROGRESS] step=5/10\n", encoding="utf-8")
+            out = io.StringIO()
+            with mock.patch.object(helper, "resolve_log", return_value=str(log)), contextlib.redirect_stdout(out):
+                rc = helper.cmd_logs({"targets": ["101"], "lines": 1, "grep": r"\[PROGRESS\]", "head": False, "err": False, "verbose": False, "base_dir": td})
+            self.assertEqual((rc, out.getvalue()), (0, "[PROGRESS] step=5/10\n"))
+
+        out_rq = io.StringIO()
+        with mock.patch.object(helper, "exclude_and_release", side_effect=[(True, "ok 101"), (True, "ok 102")]) as mer, \
+             contextlib.redirect_stdout(out_rq):
+            rc = helper.cmd_requeue({"job_ids": ["101", "102"], "exclude": "n-301"})
+        self.assertEqual(rc, 0)
+        self.assertEqual([c.args for c in mer.call_args_list], [("101", ["n-301"]), ("102", ["n-301"])])
 
     def test_print_storage_cs_quota_warn_and_power_df(self):
         q_out = "\n".join([

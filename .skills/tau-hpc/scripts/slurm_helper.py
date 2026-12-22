@@ -314,7 +314,7 @@ def cmd_dash(cfg):
     if issues:
         print(f"24h Issues ({len(issues)}, showing last 8):")
         for c in issues[-8:]:
-            tag = "TO" if c[2].startswith("TIMEOUT") else ("HW?" if c[5].startswith("00:00:") else "FAIL")
+            tag = "TO" if c[2].startswith("TIMEOUT") else ("HW?" if (c[3] == "0:53" or c[5].startswith("00:00:")) else "FAIL")
             print(f"  [{tag:4s}] {c[0]:10s} {c[1]:22s} {c[4]:12s} {c[5]:>8s} {c[2]} ({c[3]})")
 
 
@@ -348,6 +348,7 @@ def cmd_status(cfg):
 
 def cmd_logs(cfg):
     n_lines, head_mode, use_err, verbose = cfg["lines"], cfg["head"], cfg["err"], bool(cfg.get("verbose"))
+    grep_pat = re.compile(cfg["grep"]) if cfg.get("grep") else None
     base_dir = os.path.expandvars(cfg["base_dir"])
     user = os.environ.get("USER") or cfg.get("user", "galaharoni")
     resolved, rc = [], 0
@@ -390,8 +391,11 @@ def cmd_logs(cfg):
             rc = 1
             continue
         sz = os.path.getsize(path)
-        text = read_tail(path, sz if head_mode else 262144)
-        chunk = (text.splitlines()[:n_lines] if head_mode else text.splitlines()[-n_lines:]) if text else []
+        text = read_tail(path, sz if head_mode else (1048576 if grep_pat else 262144))
+        lines = text.splitlines() if text else []
+        if grep_pat:
+            lines = [ln for ln in lines if grep_pat.search(ln)]
+        chunk = lines[:n_lines] if head_mode else lines[-n_lines:]
         if show_headers:
             print(f"=== {label} ({path}, {sz} bytes) ===")
         if chunk:
@@ -401,9 +405,14 @@ def cmd_logs(cfg):
 
 def cmd_requeue(cfg):
     add_nodes = [n.strip() for n in cfg["exclude"].split(",") if n.strip()] if cfg.get("exclude") else []
-    ok, msg = exclude_and_release(cfg["job_id"], add_nodes)
-    print(msg, file=sys.stdout if ok else sys.stderr)
-    return 0 if ok else 1
+    jids = cfg.get("job_ids") or ([cfg["job_id"]] if cfg.get("job_id") else [])
+    rc = 0
+    for jid in jids:
+        ok, msg = exclude_and_release(jid, add_nodes)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        if not ok:
+            rc = 1
+    return rc
 
 
 def cmd_poll(cfg):
