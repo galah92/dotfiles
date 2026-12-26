@@ -93,6 +93,9 @@ class ParseAndPathsTest(unittest.TestCase):
             (["run", "ls"], "-c CMD"),
             (["exec", "ls"], "-c CMD"),
             (["sh", "ls -la && pwd"], "-c CMD"),
+            (["gpu"], "israel1 dash"),
+            (["gpus"], "israel1 dash"),
+            (["nodes"], "israel1 dash"),
         ):
             buf = io.StringIO()
             with mock.patch("sys.stderr", buf):
@@ -131,6 +134,7 @@ class ParseAndPathsTest(unittest.TestCase):
         self.assertIn("--time=06:00:00", out)
         self.assertIn("--dependency=afterok:5257", out)
         self.assertIn("source /mnt/lustre/TAU/galaharoni/.env", out)
+        self.assertIn('[ -d .venv/bin ] && export PATH="$PWD/.venv/bin:$PATH"', out)
         self.assertIn("PYTORCH_CUDA_ALLOC_CONF", out)
         self.assertIn("host=$(hostname) job=$SLURM_JOB_ID", out)
         self.assertIn("uv run python -m src.train --lr 1e-4", out)
@@ -216,6 +220,28 @@ class WaitTest(unittest.TestCase):
             rc = i1.run_wait(["102"])
         self.assertEqual(rc, 1)
         self.assertIn("RuntimeError: CUDA OOM", err.getvalue())
+        self.assertNotIn("likely broken node prolog/HW kill", err.getvalue())
+
+    def test_fast_user_exit_does_not_trigger_hw_kill_hint(self):
+        fail = subprocess.CompletedProcess([], 0, json.dumps({
+            "sacct_start": "2026-12-20T10:00:00", "active": [], "done": [],
+            "bad": [["103", "sp", "FAILED", "127:0", "cnode006", "00:00:01"]], "cancelled": [], "log_hits": {},
+        }), "")
+        log_tail = subprocess.CompletedProcess([], 0, "bash: python: command not found\n", "")
+        err = io.StringIO()
+        with (
+            mock.patch.object(i1, "get_auth_status", return_value=self._auth_ok()),
+            mock.patch.object(i1, "run_helper", side_effect=[fail, log_tail]),
+            mock.patch("sys.stderr", err),
+        ):
+            rc = i1.run_wait(["103"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("likely broken node prolog/HW kill", err.getvalue())
+        self.assertTrue(i1.is_likely_node_hw_fail("FAILED", "0:53"))
+        self.assertTrue(i1.is_likely_node_hw_fail("NODE_FAIL", "0:0"))
+        self.assertTrue(i1.is_likely_node_hw_fail("FAILED", "0:9"))
+        self.assertFalse(i1.is_likely_node_hw_fail("FAILED", "1:0"))
+        self.assertFalse(i1.is_likely_node_hw_fail("FAILED", "127:0"))
 
     def test_wait_surfaces_stderr_and_warns_wedged_once(self):
         wedged_poll = subprocess.CompletedProcess([], 0, json.dumps({
@@ -324,6 +350,121 @@ class HelperTest(unittest.TestCase):
             )
         self.assertEqual(rc, 1)
         self.assertIn("galaharoni@tau.ac.il", err.getvalue())
+
+    def test_passthrough_and_transfer_retry_on_mux_255(self):
+        calls = []
+
+        def fake_run(cmd, check=False):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 255 if len(calls) == 1 else 0)
+
+        with (
+            mock.patch.object(i1, "require_auth", return_value={"valid": True}),
+            mock.patch.object(i1, "ssh_opts", side_effect=lambda use_mux=True: ("-o", f"Mux={use_mux}")),
+            mock.patch.object(i1.subprocess, "run", side_effect=fake_run),
+        ):
+            rc = i1.main(["ls", "-la"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("Mux=True", calls[0])
+        self.assertIn("Mux=False", calls[1])
+
+    def test_spawn_tsh_login_passes_force(self):
+        captured_cmd = []
+
+        class DummyProc:
+            pid = 424242
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+        def fake_popen(cmd, stdout=None, **kwargs):
+            captured_cmd.extend(cmd)
+            stdout.write(b"Use the following URL:\nhttp://127.0.0.1:43210/abc\n")
+            stdout.flush()
+            return DummyProc()
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "state.json"
+            with (
+                mock.patch.object(i1, "STATE_FILE", sf),
+                mock.patch.object(i1, "find_tsh", return_value="/usr/local/bin/tsh"),
+                mock.patch.object(i1, "kill_stale_auth"),
+                mock.patch.object(i1, "pick_port", return_value=43210),
+                mock.patch.object(i1.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(
+                    i1, "http_get_no_redirect",
+                    return_value=(302, {"location": "https://login.nvidia.com/authorize?state=s1"}, ""),
+                ),
+            ):
+                proc, state = i1.spawn_tsh_login(43210, detached=True)
+            self.assertIsNone(proc)
+            self.assertIn("--force", captured_cmd)
+            self.assertEqual(state["port"], 43210)
+
+    def test_tau_sms_auth_start_and_complete_otp(self):
+        import base64 as _b64
+
+        nfst_sms = _b64.b64encode(json.dumps({
+            "ls": {"current_method": "SMS_OTP:1", "msg": "SMS sent", "recipient": "05*-***-1234"},
+        }).encode()).decode()
+        user_html = '<form method="POST" action="/osp/sso"><input type="hidden" name="cexid" value="1"><input type="text" name="Ecom_User_ID"></form>'
+        pw_html = '<form method="POST" action="/osp/pw"><input type="hidden" name="option" value="credential"><input type="password" name="nffc"></form>'
+        sms_html = f'<form method="POST" action="/osp/sms"><input type="hidden" name="nfst" value="{nfst_sms}"><input type="text" name="nffc"></form>'
+        saml_html = '<form method="POST" action="https://login.nvidia.com/saml"><input type="hidden" name="SAMLResponse" value="TOK"></form>'
+
+        posted = []
+
+        def fake_fetch(opener, redir, url, data=None, timeout=25.0):
+            posted.append((url, data))
+            if "login.nvidia.com/authorize" in url:
+                return ("https://static-login.nvidia.com/service/default/index.html?redirect_uri=https%3A%2F%2Flogin.nvidia.com%2Fcallback%2Femail&state=st1", "<html></html>", None)
+            if "login.nvidia.com/callback/email" in url:
+                return ("https://mfa.tau.ac.il/osp/a/TOP/auth/saml2/sso", user_html, None)
+            if url.endswith("/osp/sso"):
+                return ("https://mfa.tau.ac.il/osp/a/TOP/auth/saml2/sso?sid=0", pw_html, None)
+            if url.endswith("/osp/pw"):
+                return ("https://mfa.tau.ac.il/osp/a/TOP/auth/app/contractcontinue", sms_html, None)
+            if url.endswith("/osp/sms"):
+                return ("https://mfa.tau.ac.il/osp/a/TOP/auth/app/contractcontinue", saml_html, None)
+            if "login.nvidia.com/saml" in url:
+                return (
+                    "https://ext-nv-prd-dgxc.teleport.sh/v1/webapi/oidc/callback?state=s&code=c",
+                    '<html><head><meta http-equiv="refresh" content="0;URL=\'http://127.0.0.1:43210/callback?response=ok\'" /></head></html>',
+                    None,
+                )
+            raise AssertionError(f"unexpected url: {url}")
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "state.json"
+            with (
+                mock.patch.object(i1, "STATE_FILE", sf),
+                mock.patch.object(i1, "_sso_fetch", side_effect=fake_fetch),
+                mock.patch.object(i1, "get_tau_creds", return_value=("alice", "secret")),
+                mock.patch.object(i1, "get_auth_status", return_value={"valid": False, "remaining_sec": -1.0, "reason": "expired"}),
+                mock.patch.object(i1, "spawn_tsh_login", return_value=(None, {"pid": 0, "port": 43210, "sso_url": "https://login.nvidia.com/authorize?x=1"})),
+                mock.patch("sys.stdout", io.StringIO()) as out1,
+            ):
+                rc1 = i1.run_auth(["start"])
+            self.assertEqual(rc1, 0)
+            self.assertIn("SMS OTP sent via TAU IdP to 05*-***-1234", out1.getvalue())
+            saved = json.loads(sf.read_text(encoding="utf-8"))
+            self.assertEqual(saved["mode"], "sms")
+            self.assertEqual(saved["otp_field"], "nffc")
+
+            cb_seen = []
+            with (
+                mock.patch.object(i1, "STATE_FILE", sf),
+                mock.patch.object(i1, "_sso_fetch", side_effect=fake_fetch),
+                mock.patch.object(i1, "complete_callback", side_effect=lambda u, proc=None: (cb_seen.append(u), 0)[1]),
+            ):
+                rc2 = i1.run_auth(["complete", "123456"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(cb_seen, ["http://127.0.0.1:43210/callback?response=ok"])
+            self.assertEqual(posted[-2][1]["nffc"], "123456")
 
 
 if __name__ == "__main__":

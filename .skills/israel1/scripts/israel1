@@ -6,6 +6,9 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import datetime, timezone
+import html
+from html.parser import HTMLParser
+import http.cookiejar
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -15,6 +18,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -170,6 +174,407 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _StopAtLocalhostRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.local_redirect: str | None = None
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"):
+            self.local_redirect = newurl
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _FormParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.forms: list[dict[str, object]] = []
+        self._cur: dict[str, object] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if t == "form":
+            self._cur = {
+                "action": a.get("action", ""),
+                "method": (a.get("method") or "GET").upper(),
+                "inputs": [],
+            }
+            self.forms.append(self._cur)
+        elif t == "input" and self._cur is not None and "disabled" not in a:
+            self._cur["inputs"].append({  # type: ignore[union-attr]
+                "type": (a.get("type") or "text").lower(),
+                "name": a.get("name", ""),
+                "value": a.get("value", ""),
+                "id": a.get("id", ""),
+            })
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "form":
+            self._cur = None
+
+
+def parse_forms(body: str) -> list[dict[str, object]]:
+    p = _FormParser()
+    p.feed(body)
+    return p.forms
+
+
+def get_tau_creds() -> tuple[str | None, str | None]:
+    user, pw = os.environ.get("TAU_USERNAME"), os.environ.get("TAU_PASSWORD")
+    if not (user and pw):
+        env_file = Path.home() / ".config/tau-hpc/env"
+        if env_file.is_file():
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    k = k.removeprefix("export ").strip()
+                    val = shlex.split(v)[0] if v.strip() else ""
+                    if k == "TAU_USERNAME" and not user:
+                        user = val
+                    elif k == "TAU_PASSWORD" and not pw:
+                        pw = val
+    return user, pw
+
+
+def serialize_cookies(cj: http.cookiejar.CookieJar) -> list[dict[str, object]]:
+    out = []
+    for c in cj:
+        out.append({
+            "version": c.version, "name": c.name, "value": c.value,
+            "port": c.port, "port_specified": c.port_specified,
+            "domain": c.domain, "domain_specified": c.domain_specified,
+            "domain_initial_dot": c.domain_initial_dot,
+            "path": c.path, "path_specified": c.path_specified,
+            "secure": c.secure, "expires": c.expires, "discard": c.discard,
+            "comment": c.comment, "comment_url": c.comment_url,
+            "rest": getattr(c, "_rest", {}), "rfc2109": c.rfc2109,
+        })
+    return out
+
+
+def deserialize_cookies(items: list[dict[str, object]]) -> http.cookiejar.CookieJar:
+    cj = http.cookiejar.CookieJar()
+    for d in items:
+        cj.set_cookie(http.cookiejar.Cookie(
+            version=int(d.get("version", 0)),
+            name=str(d["name"]),
+            value=None if d.get("value") is None else str(d["value"]),
+            port=None if d.get("port") is None else str(d["port"]),
+            port_specified=bool(d.get("port_specified", False)),
+            domain=str(d.get("domain", "")),
+            domain_specified=bool(d.get("domain_specified", False)),
+            domain_initial_dot=bool(d.get("domain_initial_dot", False)),
+            path=str(d.get("path", "/")),
+            path_specified=bool(d.get("path_specified", True)),
+            secure=bool(d.get("secure", False)),
+            expires=None if d.get("expires") is None else int(d["expires"]),
+            discard=bool(d.get("discard", True)),
+            comment=None if d.get("comment") is None else str(d["comment"]),
+            comment_url=None if d.get("comment_url") is None else str(d["comment_url"]),
+            rest=dict(d.get("rest") or {}),
+            rfc2109=bool(d.get("rfc2109", False)),
+        ))
+    return cj
+
+
+def _build_sso_opener(cj: http.cookiejar.CookieJar) -> tuple[urllib.request.OpenerDirector, _StopAtLocalhostRedirect]:
+    ctx = ssl.create_default_context()
+    ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+    redir = _StopAtLocalhostRedirect()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(cj),
+        urllib.request.HTTPSHandler(context=ctx),
+        redir,
+    )
+    opener.addheaders = [
+        ("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
+    ]
+    return opener, redir
+
+
+def _sso_fetch(
+    opener: urllib.request.OpenerDirector,
+    redir: _StopAtLocalhostRedirect,
+    url: str,
+    data: dict[str, str] | bytes | None = None,
+    timeout: float = 25.0,
+) -> tuple[str, str, str | None]:
+    redir.local_redirect = None
+    payload = urllib.parse.urlencode(data).encode("utf-8") if isinstance(data, dict) else data
+    req = urllib.request.Request(url, data=payload)
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            final_url = r.geturl()
+            body = r.read().decode("utf-8", "replace")
+            if redir.local_redirect:
+                return final_url, body, redir.local_redirect
+            return final_url, body, None
+    except urllib.error.HTTPError as e:
+        if redir.local_redirect:
+            return e.geturl(), "", redir.local_redirect
+        loc = e.headers.get("Location") or e.headers.get("location") or ""
+        p = urllib.parse.urlparse(loc)
+        if e.code in (301, 302, 303, 307, 308) and p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost"):
+            return e.geturl(), "", loc
+        raise
+
+
+def _sso_submit_form(
+    opener: urllib.request.OpenerDirector,
+    redir: _StopAtLocalhostRedirect,
+    base_url: str,
+    form: dict[str, object],
+    extra: dict[str, str] | None = None,
+) -> tuple[str, str, str | None]:
+    inputs = form["inputs"]  # type: ignore[index]
+    fields = {str(i["name"]): str(i["value"]) for i in inputs if i.get("name")} | (extra or {})
+    action = urllib.parse.urljoin(base_url, html.unescape(str(form["action"])))
+    if str(form.get("method", "GET")).upper() == "POST":
+        return _sso_fetch(opener, redir, action, fields)
+    qs = urllib.parse.urlencode(fields)
+    target = f"{action}{'&' if '?' in action else '?'}{qs}" if qs else action
+    return _sso_fetch(opener, redir, target)
+
+
+def _sso_follow_auto(
+    opener: urllib.request.OpenerDirector,
+    redir: _StopAtLocalhostRedirect,
+    url: str,
+    body: str,
+    local_cb: str | None = None,
+) -> tuple[str, str, str | None]:
+    for _ in range(12):
+        if local_cb:
+            return url, body, local_cb
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"):
+            return url, body, url
+        forms = parse_forms(body)
+        auto_form = next(
+            (
+                f for f in forms
+                if any(i["name"] in {"SAMLRequest", "SAMLResponse", "code", "id_token"} for i in f["inputs"])  # type: ignore[index]
+            ),
+            None,
+        )
+        if auto_form is not None:
+            url, body, local_cb = _sso_submit_form(opener, redir, url, auto_form)
+            continue
+        if (
+            len(forms) == 1
+            and not [i for i in forms[0]["inputs"] if i["type"] not in {"hidden", "submit", "button", "image"}]  # type: ignore[index]
+            and "submit()" in body
+        ):
+            url, body, local_cb = _sso_submit_form(opener, redir, url, forms[0])
+            continue
+        m_js = re.search(
+            r"""(?:(?:window|top|self|parent|document)\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]|location\.replace\(\s*['"]([^'"]+)['"]\s*\)""",
+            body,
+        )
+        if m_js:
+            target = html.unescape(m_js.group(1) or m_js.group(2))
+            if target and not target.startswith("javascript:"):
+                joined = urllib.parse.urljoin(url, target)
+                jp = urllib.parse.urlparse(joined)
+                if jp.scheme == "http" and jp.hostname in ("127.0.0.1", "localhost"):
+                    return url, body, joined
+                url, body, local_cb = _sso_fetch(opener, redir, joined)
+                continue
+        m_meta = re.search(
+            r"""<meta[^>]+http-equiv=["']?refresh["']?[^>]+url=\s*['"]?([^"'>\s]+)""",
+            body,
+            re.I,
+        )
+        if m_meta:
+            joined = urllib.parse.urljoin(url, html.unescape(m_meta.group(1)))
+            jp = urllib.parse.urlparse(joined)
+            if jp.scheme == "http" and jp.hostname in ("127.0.0.1", "localhost"):
+                return url, body, joined
+            url, body, local_cb = _sso_fetch(opener, redir, joined)
+            continue
+        m_cb = re.search(r"""(http://(?:127\.0\.0\.1|localhost):\d+/callback\?[^"'\s<>]+)""", body)
+        if m_cb:
+            return url, body, html.unescape(m_cb.group(1))
+        break
+    return url, body, local_cb
+
+
+def _decode_osp_nfst(form: dict[str, object]) -> dict[str, object]:
+    for inp in form.get("inputs", []):  # type: ignore[union-attr]
+        if inp.get("name") == "nfst" and inp.get("value"):
+            raw = str(inp["value"])
+            try:
+                pad = "=" * (-len(raw) % 4)
+                return json.loads(base64.b64decode(raw + pad).decode("utf-8", "replace"))
+            except Exception:
+                return {}
+    return {}
+
+
+def _find_otp_form(body: str) -> tuple[dict[str, object], str, dict[str, object]] | None:
+    for f in parse_forms(body):
+        nfst = _decode_osp_nfst(f)
+        vis = [
+            i for i in f["inputs"]  # type: ignore[index]
+            if i.get("name")
+            and i["type"] in ("text", "tel", "number", "password")
+            and i["name"] != "Ecom_User_ID"
+        ]
+        if vis:
+            # Prefer explicit OTP-like field names if multiple visible inputs exist
+            chosen = next(
+                (i for i in vis if any(k in i["name"].lower() for k in ("otp", "token", "nffc", "code", "answer"))),
+                vis[0],
+            )
+            return f, str(chosen["name"]), nfst
+    return None
+
+
+def start_tau_sms_auth(sso_url: str, username: str, password: str) -> dict[str, object]:
+    """Execute NVIDIA EmailPicker + TAU OSP username/password up to the SMS OTP prompt."""
+    cj = http.cookiejar.CookieJar()
+    opener, redir = _build_sso_opener(cj)
+
+    # 1. NVIDIA authorize -> EmailPicker SPA (or direct redirect)
+    url, body, local_cb = _sso_fetch(opener, redir, sso_url)
+    url, body, local_cb = _sso_follow_auto(opener, redir, url, body, local_cb)
+    if local_cb:
+        return {"callback_url": local_cb}
+
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    if "redirect_uri" in qs and "state" in qs and "nvidia.com" in urllib.parse.urlparse(url).netloc:
+        email_cb = qs["redirect_uri"][0]
+        url, body, local_cb = _sso_fetch(opener, redir, email_cb, {"email": TAU_EMAIL, "state": qs["state"][0]})
+        url, body, local_cb = _sso_follow_auto(opener, redir, url, body, local_cb)
+        if local_cb:
+            return {"callback_url": local_cb}
+
+    # 2. TAU OSP Username page (Ecom_User_ID, without password field yet)
+    forms = parse_forms(body)
+    user_only_form = next(
+        (
+            f for f in forms
+            if any(i["name"] == "Ecom_User_ID" for i in f["inputs"])  # type: ignore[index]
+            and not any(i["type"] == "password" for i in f["inputs"])  # type: ignore[index]
+        ),
+        None,
+    )
+    if user_only_form is not None:
+        url, body, local_cb = _sso_submit_form(opener, redir, url, user_only_form, {"Ecom_User_ID": username})
+        url, body, local_cb = _sso_follow_auto(opener, redir, url, body, local_cb)
+        if local_cb:
+            return {"callback_url": local_cb}
+
+    # 3. TAU OSP Password page (LDAP_PASSWORD:1) -> triggers SMS OTP
+    forms = parse_forms(body)
+    pw_form = next(
+        (f for f in forms if any(i["type"] == "password" and i.get("name") for i in f["inputs"])),  # type: ignore[index]
+        None,
+    )
+    if pw_form is None:
+        raise RuntimeError(f"Expected TAU password form at {url}")
+    pw_field = next(str(i["name"]) for i in pw_form["inputs"] if i["type"] == "password" and i.get("name"))  # type: ignore[index]
+    extra = {pw_field: password}
+    if any(i["name"] == "Ecom_User_ID" for i in pw_form["inputs"]):  # type: ignore[index]
+        extra["Ecom_User_ID"] = username
+    url, body, local_cb = _sso_submit_form(opener, redir, url, pw_form, extra)
+    url, body, local_cb = _sso_follow_auto(opener, redir, url, body, local_cb)
+    if local_cb:
+        return {"callback_url": local_cb}
+
+    # 4. Should now be on TAU SMS_OTP:1 form
+    otp_match = _find_otp_form(body)
+    if otp_match is None:
+        raise RuntimeError(f"Expected TAU SMS OTP form after password submission (ended at {url})")
+    otp_form, otp_field, nfst = otp_match
+    ls = nfst.get("ls") if isinstance(nfst.get("ls"), dict) else {}
+    if ls.get("wrongPassword") or ls.get("accountLocked") or ls.get("accountDisabled"):
+        raise RuntimeError(f"TAU IdP rejected credentials ({ls.get('msg') or 'wrong password'})")
+    if ls.get("current_method") == "LDAP_PASSWORD:1":
+        raise RuntimeError(f"TAU IdP stayed on password step ({ls.get('msg') or 'check TAU_USERNAME/TAU_PASSWORD'})")
+
+    return {
+        "otp_page_url": url,
+        "otp_form": otp_form,
+        "otp_field": otp_field,
+        "otp_method": str(ls.get("current_method") or "SMS_OTP"),
+        "otp_msg": str(ls.get("msg") or ""),
+        "otp_recipient": str(ls.get("recipient") or ""),
+        "cookies": serialize_cookies(cj),
+    }
+
+
+def complete_otp(otp: str, proc: subprocess.Popen | None = None) -> int:
+    otp = otp.strip().strip("'\"")
+    if not re.fullmatch(r"[0-9A-Za-z-]{4,12}", otp):
+        print("ERROR: OTP code looks invalid (expected SMS verification code).", file=sys.stderr)
+        return 2
+    if not STATE_FILE.is_file():
+        print("ERROR: no active SMS auth session found — run 'israel1 auth start' first.", file=sys.stderr)
+        return 1
+    try:
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"ERROR: could not read auth state ({e}) — run 'israel1 auth start' again.", file=sys.stderr)
+        return 1
+    if state.get("mode") != "sms" or not state.get("otp_form"):
+        print("ERROR: active auth session is not in SMS OTP mode — paste the callback URL or run 'israel1 auth start'.", file=sys.stderr)
+        return 1
+
+    pid = proc.pid if proc else int(state.get("pid", 0) or 0)
+    if pid > 0:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            print(
+                "ERROR: local tsh login process already exited (the 3-minute login session expired) — run 'israel1 auth start' again.",
+                file=sys.stderr,
+            )
+            kill_stale_auth()
+            return 1
+
+    cj = deserialize_cookies(list(state.get("cookies") or []))
+    opener, redir = _build_sso_opener(cj)
+    try:
+        url, body, local_cb = _sso_submit_form(
+            opener, redir, str(state["otp_page_url"]), state["otp_form"], {str(state["otp_field"]): otp},
+        )
+        url, body, local_cb = _sso_follow_auto(opener, redir, url, body, local_cb)
+    except (urllib.error.URLError, TimeoutError) as e:
+        print(f"ERROR: TAU IdP request failed while submitting OTP ({e}).", file=sys.stderr)
+        return 1
+
+    if not local_cb:
+        retry_match = _find_otp_form(body)
+        reason = "OTP rejected or expired" if "tau.ac.il" in url else "unexpected redirect/callback page"
+        if retry_match is not None:
+            new_form, new_field, nfst = retry_match
+            ls = nfst.get("ls") if isinstance(nfst.get("ls"), dict) else {}
+            if ls.get("msg"):
+                reason = str(ls["msg"])
+            # Update saved state so user can retry a typo while tsh is still alive
+            if not ls.get("expired") and not ls.get("otpexpired") and not ls.get("rejected"):
+                state.update({
+                    "otp_page_url": url,
+                    "otp_form": new_form,
+                    "otp_field": new_field,
+                    "cookies": serialize_cookies(cj),
+                })
+                STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+                os.chmod(STATE_FILE, 0o600)
+                print(f"ERROR: TAU IdP did not accept OTP ({reason}). Retry with 'israel1 auth complete <CODE>' or restart with 'israel1 auth start'.", file=sys.stderr)
+                return 1
+        print(f"ERROR: SAML/OIDC flow did not reach Teleport callback (ended at {url}; {reason}). Run 'israel1 auth start' again.", file=sys.stderr)
+        kill_stale_auth()
+        return 1
+
+    return complete_callback(local_cb, proc=proc)
+
+
 def http_get_no_redirect(url: str, timeout: float = 10.0) -> tuple[int, dict[str, str], str]:
     opener = urllib.request.build_opener(_NoRedirect)
     req = urllib.request.Request(url, method="GET")
@@ -195,6 +600,7 @@ def spawn_tsh_login(port: int, detached: bool) -> tuple[subprocess.Popen | None,
         f"--proxy={PROXY}",
         f"--auth={AUTH_CONNECTOR}",
         "--browser=none",
+        "--force",
         f"--bind-addr=127.0.0.1:{chosen_port}",
     ]
     with open(log_path, "wb") as log_fp:
@@ -315,10 +721,11 @@ def complete_callback(callback_url: str, proc: subprocess.Popen | None = None) -
 
 def run_auth(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="israel1 auth", description="Manage Teleport SSO authentication (~4h TTL).")
-    ap.add_argument("action", nargs="?", choices=("status", "start", "complete", "login", "logout"), default="login")
-    ap.add_argument("callback_url", nargs="?", help="Callback URL for 'auth complete'")
+    ap.add_argument("action", nargs="?", choices=("status", "start", "complete", "otp", "login", "logout"), default="login")
+    ap.add_argument("token_or_url", nargs="?", help="SMS OTP code or callback URL for 'auth complete' / 'auth otp'")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Localhost callback port (default: {DEFAULT_PORT})")
     ap.add_argument("--force", action="store_true", help="Force re-login even if cert is still valid")
+    ap.add_argument("--browser", "--manual", dest="browser", action="store_true", help="Skip automated TAU SMS flow and print the login.nvidia.com browser URL")
     args = ap.parse_args(argv)
 
     if args.action == "status":
@@ -331,11 +738,14 @@ def run_auth(argv: list[str]) -> int:
         clear_ssh_mux()
         return subprocess.run([find_tsh(), "logout"], check=False).returncode
 
-    if args.action == "complete":
-        if not args.callback_url:
-            print("Usage: israel1 auth complete '<http://127.0.0.1:.../callback?...>'", file=sys.stderr)
+    if args.action in ("complete", "otp"):
+        if not args.token_or_url:
+            print("Usage: israel1 auth complete <SMS_OTP_OR_CALLBACK_URL>", file=sys.stderr)
             return 2
-        return complete_callback(args.callback_url)
+        val = args.token_or_url.strip().strip("'\"")
+        if args.action == "complete" and (val.startswith("http://") or val.startswith("https://")):
+            return complete_callback(val)
+        return complete_otp(val)
 
     if not args.force:
         status = get_auth_status()
@@ -346,17 +756,42 @@ def run_auth(argv: list[str]) -> int:
     detached = args.action == "start"
     proc, state = spawn_tsh_login(args.port, detached=detached)
     port = state["port"]
-    print(f"SSO URL (sign in as {TAU_EMAIL}, valid ~3 min):")
-    print(state["sso_url"])
-    print()
-    if detached:
-        print(f"Auto-completes if localhost:{port} is forwarded to this VM.")
-        print("Otherwise paste the final http://127.0.0.1:... callback URL into:")
-        print("  israel1 auth complete '<URL>'")
-        return 0
 
-    assert proc is not None
-    print(f"Waiting for callback on 127.0.0.1:{port} (paste callback URL + Enter, or auto-completes if forwarded):", file=sys.stderr)
+    sms_ready = False
+    tau_user, tau_pw = (None, None) if args.browser else get_tau_creds()
+    if not args.browser and tau_user and tau_pw:
+        try:
+            sms = start_tau_sms_auth(str(state["sso_url"]), tau_user, tau_pw)
+            if "callback_url" in sms:
+                return complete_callback(str(sms["callback_url"]), proc=proc)
+            state.update({"mode": "sms", **sms})
+            STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            os.chmod(STATE_FILE, 0o600)
+            sms_ready = True
+        except Exception as exc:
+            print(f"WARN: automated TAU SMS login failed ({exc}); falling back to browser SSO URL.", file=sys.stderr)
+
+    if sms_ready:
+        recip = f" to {state['otp_recipient']}" if state.get("otp_recipient") else ""
+        print(f"SMS OTP sent via TAU IdP{recip} (valid ~3 min; method={state.get('otp_method', 'SMS_OTP')}).")
+        if detached:
+            print("Reply with the SMS code and run:")
+            print("  israel1 auth complete <CODE>")
+            return 0
+        assert proc is not None
+        print("Enter SMS OTP code (or paste callback URL): ", end="", file=sys.stderr, flush=True)
+    else:
+        print(f"SSO URL (sign in as {TAU_EMAIL}, valid ~3 min):")
+        print(state["sso_url"])
+        print()
+        if detached:
+            print(f"Auto-completes if localhost:{port} is forwarded to this VM.")
+            print("Otherwise paste the final http://127.0.0.1:... callback URL into:")
+            print("  israel1 auth complete '<URL>'")
+            return 0
+        assert proc is not None
+        print(f"Waiting for callback on 127.0.0.1:{port} (paste callback URL + Enter, or auto-completes if forwarded):", file=sys.stderr)
+
     try:
         while True:
             if proc.poll() is not None:
@@ -372,7 +807,10 @@ def run_auth(argv: list[str]) -> int:
             if rlist:
                 line = sys.stdin.readline()
                 if line and line.strip():
-                    return complete_callback(line.strip(), proc=proc)
+                    val = line.strip()
+                    if val.startswith("http://") or val.startswith("https://"):
+                        return complete_callback(val, proc=proc)
+                    return complete_otp(val, proc=proc)
     except KeyboardInterrupt:
         proc.terminate()
         STATE_FILE.unlink(missing_ok=True)
@@ -486,7 +924,6 @@ def run_transfer(mode: str, argv: list[str]) -> int:
         return 2
 
     require_auth()
-    opts = ssh_opts(use_mux=True)
     sources, dst = list(argv[:-1]), argv[-1]
     use_rsync = bool(shutil.which("rsync"))
 
@@ -516,16 +953,28 @@ def run_transfer(mode: str, argv: list[str]) -> int:
             rspec.append(f":{rp}" if (use_rsync and i > 0) else f"{REMOTE_USER}@{LOGIN_FQDN}:{rp}")
         pair = [*rspec, dst]
 
-    if use_rsync:
-        excl = [f"--exclude={e}" for e in RSYNC_EXCLUDES]
-        mkpath = ["--mkpath"] if is_put else []
-        cmd = [
-            "rsync", "-az", "--partial", *mkpath, f"--skip-compress={SKIP_COMPRESS_EXTS}",
-            *excl, "-e", shlex.join(["ssh", *opts]), *pair,
-        ]
-    else:
-        cmd = ["scp", "-r", "-C", *opts, *pair]
-    return subprocess.run(cmd, check=False).returncode
+    for use_mux in (True, False):
+        opts = ssh_opts(use_mux=use_mux)
+        if use_rsync:
+            excl = [f"--exclude={e}" for e in RSYNC_EXCLUDES]
+            mkpath = ["--mkpath"] if is_put else []
+            cmd = [
+                "rsync", "-az", "--partial", *mkpath, f"--skip-compress={SKIP_COMPRESS_EXTS}",
+                *excl, "-e", shlex.join(["ssh", *opts]), *pair,
+            ]
+        else:
+            cmd = ["scp", "-r", "-C", *opts, *pair]
+        rc = subprocess.run(cmd, check=False).returncode
+        if not (use_mux and rc == 255):
+            return rc
+    return 255
+
+
+def is_likely_node_hw_fail(state: str, exit_code: str) -> bool:
+    """True for Slurm prolog/node/signal kills (0:53, NODE_FAIL, 0:<sig>), not user exit codes like 1:0 or 127:0."""
+    if exit_code == "0:53" or state.startswith("NODE_FAIL"):
+        return True
+    return exit_code.startswith("0:") and exit_code != "0:0"
 
 
 def run_wait(argv: list[str]) -> int:
@@ -564,7 +1013,7 @@ def run_wait(argv: list[str]) -> int:
         jids = [r[0] for r in rows[:3]]
         for row in rows[:3]:
             st, ec, node, elap = row[2], row[3], row[4], row[5]
-            if ec == "0:53" or st.startswith("NODE_FAIL") or (st.startswith("FAILED") and elap.startswith("00:00:0") and elap[-1:] <= "5"):
+            if is_likely_node_hw_fail(st, ec):
                 ex = f" — resubmit with --sbatch=--exclude={node}" if node and node not in ("None", "(null)") else ""
                 print(f"[israel1 wait] HINT: job {row[0]} hit {st} ({ec}) on {node} in {elap} (likely broken node prolog/HW kill{ex})", file=sys.stderr, flush=True)
         if jids:
@@ -752,6 +1201,7 @@ def build_submit_invocation(args: argparse.Namespace) -> tuple[str, list[str], s
         "export PYTHONUNBUFFERED=1\n"
         'export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"\n'
         'cd -- "${SLURM_SUBMIT_DIR:-$PWD}"\n'
+        '[ -d .venv/bin ] && export PATH="$PWD/.venv/bin:$PATH"\n'
         'echo "== $(date -Is) host=$(hostname) job=$SLURM_JOB_ID gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || echo none) =="\n'
         f"{body_cmd}\n"
     )
@@ -817,7 +1267,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         prog="israel1",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         usage=(
-            "israel1 auth [status|start|complete|login|logout] | israel1 dash [REGEX]\n"
+            "israel1 auth [status|start|complete|otp|login|logout] | israel1 dash [REGEX]\n"
             "       israel1 submit [OPTS] (-c CMD | -- CMD...) | israel1 wait [OPTS] [ID|REGEX ...]\n"
             "       israel1 status [ID|REGEX ...] | israel1 logs [-n 40] <ID|REGEX ...>\n"
             "       israel1 put|get SRC... DST | israel1 [-C DIR] [-c CMD | [--] CMD ...]"
@@ -825,7 +1275,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         description="NVIDIA Israel-1 (tlv01-ib-4) CLI: Teleport auth, H100 dashboards, Slurm submit/status/logs/wait, rsync, and passthrough.",
         epilog=(
             "Subcommands:\n"
-            "  israel1 auth [status|start|complete|login|logout]  Manage Teleport SSO (~4h TTL; use galaharoni@tau.ac.il)\n"
+            "  israel1 auth [status|start|complete|otp|login|logout]  Teleport SSO (~4h TTL; auto TAU SMS OTP, --browser fallback)\n"
             "  israel1 dash [REGEX]                               Cert TTL, free H100s/whole 8-GPU nodes, /home & Lustre, ETAs, 24h issues\n"
             "  israel1 submit [OPTS] (-c CMD | -- CMD...)         Submit Slurm job without writing an .sbatch file (prints JOBID)\n"
             "  israel1 status [ID|REGEX ...]                      Queue, pending start times, and sacct/24h issues\n"
@@ -913,6 +1363,9 @@ def main(argv: list[str] | None = None) -> int:
         if rest[0] == "sh" and len(rest) == 2 and any(c in rest[1] for c in " \t\n;&|><$`\"'()"):
             print("israel1: use 'israel1 -c CMD' instead of 'sh CMD'.", file=sys.stderr)
             return 2
+        if rest[0] in ("gpu", "gpus", "nodes"):
+            print("israel1: use 'israel1 dash' to check H100 GPU/node availability.", file=sys.stderr)
+            return 2
 
     require_auth()
     cmd = args.shell_command
@@ -924,10 +1377,15 @@ def main(argv: list[str] | None = None) -> int:
             else "exec " + shlex.join(toks)
         )
     cd_dir = working_dir(args.directory) if args.directory is not None else DEFAULT_BASE
-    return subprocess.run(
-        ["ssh", *ssh_opts(use_mux=True), f"{REMOTE_USER}@{LOGIN_FQDN}", wrap_shell(cmd, cd_dir)],
-        check=False,
-    ).returncode
+    remote_wrapped = wrap_shell(cmd, cd_dir)
+    for use_mux in (True, False):
+        rc = subprocess.run(
+            ["ssh", *ssh_opts(use_mux=use_mux), f"{REMOTE_USER}@{LOGIN_FQDN}", remote_wrapped],
+            check=False,
+        ).returncode
+        if not (use_mux and rc == 255):
+            return rc
+    return 255
 
 
 if __name__ == "__main__":

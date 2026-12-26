@@ -320,7 +320,7 @@ def cmd_logs(cfg):
                 srows = _sacct_rows(user, {m_id.group(1)}, None)
                 if srows:
                     st, ec, node, elap = srows[-1][2], srows[-1][3], srows[-1][4], srows[-1][5]
-                    if ec == "0:53" or st.startswith("NODE_FAIL") or (st.startswith("FAILED") and _elapsed_seconds(elap) <= 5):
+                    if ec == "0:53" or st.startswith("NODE_FAIL") or (ec.startswith("0:") and ec != "0:0") or (st.startswith("FAILED") and _elapsed_seconds(elap) <= 5 and not ec.startswith(("1:", "2:", "126:", "127:"))):
                         ex = f"; resubmit with --sbatch=--exclude={node}" if node and node not in ("None", "(null)") else ""
                         hint = f" — {st} ({ec}) on {node} in {elap} (likely broken node prolog/HW kill{ex})"
             print(f"israel1 logs: {label} ({path or 'not found'}): file not found{hint}", file=sys.stderr)

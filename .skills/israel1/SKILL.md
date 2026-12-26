@@ -5,12 +5,13 @@ description: Connect to and run workloads on the NVIDIA Israel-1 DGX H100 SuperP
 
 # NVIDIA Israel-1 (`tlv01-ib-4`)
 
-Dedicated TAU VPC: **19× DGX H100 nodes = 152× H100 80GB HBM3** (`defq`, 8 GPUs / 224 threads / ~1.85 TB RAM / 8× 400 Gb/s IB NDR per node; no preemption, unlimited `--time`, direct outbound HTTPS egress from GPU nodes, no TAU VPN needed). Everything operational is wrapped in **`israel1`** (`~/.local/bin/israel1`; run `israel1 --help` or `israel1 <subcmd> --help` for `auth`, `dash`, `submit`, `status`, `logs`, `wait`, `put`, `get`, and direct remote passthrough).
+Dedicated TAU VPC: **19× DGX H100 nodes = 152× H100 80GB HBM3** (`defq`, 8 GPUs / 224 threads / ~1.85 TB RAM / 8× 400 Gb/s IB NDR per node; no preemption, unlimited `--time`, direct outbound HTTPS egress from GPU nodes, no TAU VPN needed). Everything operational is wrapped in **`israel1`** (on `PATH` at `/usr/local/bin/israel1`; run `israel1 --help` or `israel1 <subcmd> --help` for `auth`, `dash`, `submit`, `status`, `logs`, `wait`, `put`, `get`, and direct remote passthrough).
 
 ## Authentication (~4h Teleport cert TTL)
 
 Never automate or bypass human MFA. Always check `israel1 auth status` first:
-- **2-step agent flow:** Run `israel1 auth start` → send the printed `login.nvidia.com` URL to the user (valid **~3 min**; must sign in as **`galaharoni@tau.ac.il`**, never `@mail.tau.ac.il`) → when they paste the final `http://127.0.0.1:43210/callback?...` URL, run `israel1 auth complete '<URL>'`.
+- **Autonomous TAU SMS OTP flow (default):** Run `israel1 auth start` — it uses `TAU_USERNAME`/`TAU_PASSWORD` (env or `~/.config/tau-hpc/env`) to walk `login.nvidia.com` (`galaharoni@tau.ac.il`) + `mfa.tau.ac.il` and trigger a TAU SMS OTP to the user's phone (valid **~3 min**). Ask the user for the SMS code, then **immediately** run `israel1 auth complete <CODE>` (or `israel1 auth otp <CODE>`). Never print credentials or cookies.
+- **Browser fallback:** Pass `israel1 auth start --browser` (or automatic fallback if credentials aren't set) → send the `login.nvidia.com` URL (user must sign in as **`galaharoni@tau.ac.il`**, never `@mail.tau.ac.il`) → run `israel1 auth complete '<http://127.0.0.1:...>'` promptly once they paste the callback URL. Use `--force` to refresh before expiry without logging out.
 - Running Slurm jobs outlive the 4h cert. For multi-hour runs, chain stages with `--dependency=afterok:<id>` and log metrics externally (e.g. W&B — compute nodes have direct HTTPS egress).
 
 ## End-to-end workflow (zero polling tokens)
@@ -23,7 +24,7 @@ JID=$(israel1 submit -C rproj --name run1 --gpus 1 --time 04:00:00 -- uv run pyt
 israel1 wait "$JID" && israel1 get rproj/results/run1.json proj/results/
 ```
 
-- **Submitting jobs:** Prefer `israel1 submit` over writing throwaway `.sbatch` files — it auto-creates `logs/`, sources `/mnt/lustre/TAU/galaharoni/.env`, sets `PYTHONUNBUFFERED=1`, logs to `logs/%x-%j.out`, supports `--gpus`, `--nodes`, `--cpus`, `--mem`, `--time`, `--dep afterok:<id>`, `--sbatch=--flag=val`, `-c '<shell pipeline>'`, and prints raw `JOBID` to `stdout`. (Existing checked-in `.sbatch` scripts still work via `israel1 -C rproj sbatch --parsable ...`.)
+- **Submitting jobs:** Prefer `israel1 submit` over writing throwaway `.sbatch` files — it auto-creates `logs/`, sources `/mnt/lustre/TAU/galaharoni/.env`, prepends `.venv/bin` to `PATH` when present, sets `PYTHONUNBUFFERED=1`, logs to `logs/%x-%j.out`, supports `--gpus`, `--nodes`, `--cpus`, `--mem`, `--time`, `--dep afterok:<id>`, `--sbatch=--flag=val`, `-c '<shell pipeline>'`, and prints raw `JOBID` to `stdout`. (Existing checked-in `.sbatch` scripts still work via `israel1 -C rproj sbatch --parsable ...`.)
 
 - **Monitoring & logs:** Run `israel1 wait "$JID" && israel1 get ...` in **one native non-blocking background command** and yield your turn (never poll in a loop or with repeating timers). Use `israel1 wait --any <ids...>` to wake as soon as **any** job completes (prints completed + still-active IDs so you can pull/inspect incrementally and re-wait on the rest), or separate background `wait && get` tasks for 2–5 independent experiments. Exit codes: `0`=done (or `--any` / `--until-log REGEX` matched), `1`=fail/missing (prints last 15 lines of failure logs + prolog hints to `stderr`), `3`=Teleport cert expired (jobs keep running on Slurm — re-auth and resume `wait`), `124`=timeout (default 8h), `130`=SIGINT. Inspect logs across jobs in one call with `israel1 logs -n 20 -g 'PROGRESS|STAGE' <ID...>`; use `israel1 -c '<shell>'` for remote shell snippets (never `run`/`exec`/`ssh`).
 - **Progress ETAs:** Emit flushed `[PROGRESS] step=X/Y eta=Zm` lines (`ep X/Y` and `step X/Y` also auto-parse) for live ETAs in `israel1 dash`.
