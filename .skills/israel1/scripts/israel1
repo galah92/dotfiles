@@ -36,6 +36,7 @@ REMOTE_USER = os.environ.get("ISRAEL1_USER", "galaharoni")
 TAU_EMAIL = f"{REMOTE_USER}@tau.ac.il"
 DEFAULT_BASE = os.environ.get("ISRAEL1_BASE", f"/mnt/lustre/TAU/{REMOTE_USER}")
 DEFAULT_PORT = int(os.environ.get("ISRAEL1_CALLBACK_PORT", "43210"))
+DEFAULT_EXCLUDE = "cnode006"  # overheating GPU (2026-12-29); set to "" when cleared
 STATE_FILE = Path(f"/tmp/israel1-auth-{os.getuid()}.json")
 
 BAD_STATES = ("FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY")
@@ -1159,6 +1160,39 @@ def run_wait(argv: list[str]) -> int:
         time.sleep(min(wargs.interval, max(1, int(wargs.timeout - elapsed))))
 
 
+def merge_slurm_exclude(cmd_args: list[str], extra_nodes: list[str]) -> list[str]:
+    out = list(cmd_args)
+    if not extra_nodes or not out:
+        return out
+
+    def _merge(existing: str) -> str:
+        items = [x.strip() for x in re.split(r",(?![^\[]*\])", existing) if x.strip()]
+        for n in extra_nodes:
+            if n not in items:
+                items.append(n)
+        return ",".join(items)
+
+    for i in range(1, len(out)):
+        tok = out[i]
+        if tok == "--":
+            break
+        if tok.startswith("--exclude="):
+            out[i] = f"--exclude={_merge(tok.split('=', 1)[1])}"
+            return out
+        if tok == "--exclude" and i + 1 < len(out):
+            out[i + 1] = _merge(out[i + 1])
+            return out
+        if tok == "-x" and i + 1 < len(out):
+            out[i + 1] = _merge(out[i + 1])
+            return out
+        if tok.startswith("-x") and len(tok) > 2:
+            out[i] = f"-x{_merge(tok[2:])}"
+            return out
+
+    out.append(f"--exclude={','.join(extra_nodes)}")
+    return out
+
+
 def build_submit_invocation(args: argparse.Namespace) -> tuple[str, list[str], str]:
     cwd = working_dir(args.directory)
     if args.shell_command is not None:
@@ -1193,6 +1227,8 @@ def build_submit_invocation(args: argparse.Namespace) -> tuple[str, list[str], s
         sb.append(f"--dependency={args.dep}")
     for extra in args.sbatch:
         sb.append(extra)
+    exclude_nodes = [n.strip() for n in re.split(r"[\s,]+(?![^\[]*\])", args.exclude or "") if n.strip()]
+    sb = merge_slurm_exclude(sb, exclude_nodes)
 
     script = (
         "#!/bin/bash\n"
@@ -1221,6 +1257,7 @@ def run_submit(argv: list[str]) -> int:
     sp.add_argument("--mem", default=None, help="memory limit, e.g. 64G (default: Slurm ~195G/GPU)")
     sp.add_argument("--time", default="04:00:00", help="walltime HH:MM:SS (default: 04:00:00)")
     sp.add_argument("--dep", default=None, help="Slurm --dependency spec, e.g. afterok:5257")
+    sp.add_argument("--exclude", default=DEFAULT_EXCLUDE, metavar="NODES", help=f"Slurm --exclude node list (default: {DEFAULT_EXCLUDE or 'none'}; pass '' to clear)")
     sp.add_argument("--output", default="logs/%x-%j.out", help="log path relative to cwd (default: logs/%%x-%%j.out)")
     sp.add_argument("--sbatch", action="append", default=[], metavar="FLAG", help="extra raw sbatch flag, use = e.g. --sbatch=--exclude=cnode014 (repeatable)")
     sp.add_argument("--dry-run", action="store_true", help="print sbatch command and script without submitting")

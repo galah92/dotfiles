@@ -161,6 +161,49 @@ class ParseAndPathsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn(f"# cwd: {i1.DEFAULT_BASE}/self-play", buf.getvalue())
 
+    def test_submit_exclude_default_clear_merge_and_literal_passthrough(self):
+        with mock.patch.object(i1, "DEFAULT_EXCLUDE", "cnode006"):
+            buf1 = io.StringIO()
+            with mock.patch("sys.stdout", buf1):
+                rc1 = i1.main(["submit", "--dry-run", "--", "echo", "hi"])
+            self.assertEqual(rc1, 0)
+            self.assertIn("--exclude=cnode006", buf1.getvalue())
+
+            buf2 = io.StringIO()
+            with mock.patch("sys.stdout", buf2):
+                rc2 = i1.main(["submit", "--exclude", "", "--dry-run", "--", "echo", "hi"])
+            self.assertEqual(rc2, 0)
+            self.assertNotIn("--exclude=", buf2.getvalue())
+
+            buf3 = io.StringIO()
+            with mock.patch("sys.stdout", buf3):
+                rc3 = i1.main(["submit", "--dry-run", "--sbatch=--exclude=cnode014", "--", "echo", "hi"])
+            self.assertEqual(rc3, 0)
+            self.assertIn("--exclude=cnode014,cnode006", buf3.getvalue())
+            self.assertEqual(buf3.getvalue().count("--exclude="), 1)
+
+            buf4 = io.StringIO()
+            with mock.patch("sys.stdout", buf4):
+                rc4 = i1.main(["submit", "--exclude", "cnode014", "--dry-run", "--", "echo", "hi"])
+            self.assertEqual(rc4, 0)
+            self.assertIn("--exclude=cnode014", buf4.getvalue())
+            self.assertNotIn("cnode006", buf4.getvalue())
+
+            captured = []
+
+            def fake_run(cmd, check=False):
+                captured.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch.object(i1, "require_auth", return_value={"valid": True}),
+                mock.patch.object(i1, "ssh_opts", return_value=("-o", "Port=3022")),
+                mock.patch.object(i1.subprocess, "run", side_effect=fake_run),
+            ):
+                rc5 = i1.main(["sbatch", "--parsable", "run.sbatch"])
+            self.assertEqual(rc5, 0)
+            self.assertIn("exec sbatch --parsable run.sbatch", captured[0][-1])
+
 
 class WaitTest(unittest.TestCase):
     def _auth_ok(self):
